@@ -1,0 +1,37 @@
+# Build directories
+build-*/
+
+# Compiled files
+*.o
+*.a
+*.so
+*.dll
+*.exe
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# IDE
+.vscode/
+.idea/
+
+# Temporary and generated data
+data/
+*.png
+*.gif
+*.h5
+*.hdf5
+*.vtk
+*.vtu
+*.pvtu
+perf.data*
+perf-report*
+TempCodeSave.txt
+
+# Python
+__pycache__/
+*.pyc
