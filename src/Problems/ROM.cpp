@@ -120,7 +120,7 @@ const Eigen::MatrixXd& ReactionDiffusionROM<cellType>::spatialJacobian(const Eig
 }
 
 template <CellType cellType>
-void ReactionDiffusionROM<cellType>::hyperReduceNonlinearOperator(const SimulationResult& snapshots)
+void ReactionDiffusionROM<cellType>::hyperReduceNonlinearOperator(const SimulationResult& snapshots, double tolerance)
 {
     auto nonlinearReactionForm = [&](
         std::size_t testField,
@@ -142,15 +142,15 @@ void ReactionDiffusionROM<cellType>::hyperReduceNonlinearOperator(const Simulati
 
     ecsw.constructTrainingData(reducedBasis, FEspace, BC, redAssembler, snapshots, nonlinearOperator, nonlinearReactionForm);
 
-    ecsw.computeElementWeights(1000, 5e-4);
+    ecsw.computeElementWeights(FEspace.numElems(), tolerance);
 
     hyperReduced = true;
 }
 
 template <CellType cellType>
-void ReactionDiffusionROM<cellType>::hyperReduceNonlinearOperator()
+void ReactionDiffusionROM<cellType>::hyperReduceNonlinearOperator(double tolerance)
 {
-    ecsw.computeElementWeights(1000, 5e-4);
+    ecsw.computeElementWeights(FEspace.numElems(), tolerance);
 
     hyperReduced = true;
 }

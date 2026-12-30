@@ -10,6 +10,7 @@
 #include <FiniteElementSpace/FiniteElementSpace.hpp>
 #include <Common/CustomErrors.hpp>
 #include <BoundaryConditions/BoundaryConditions.hpp>
+#include <ECSW/ECSW.hpp>
 
 #include <Eigen/Dense>
 
@@ -61,8 +62,9 @@ inline void writeSolutionEvolution(
 }
 
 inline void writeReducedBasis(
-        HDF5Writer& writer, 
+    HDF5Writer& writer, 
     const Eigen::MatrixXd& redBasis,
+    std::size_t reducedDimension,
     const std::string& model = "rom")
 {
     if (model != "rom" && model != "hyper_rom")
@@ -70,6 +72,7 @@ inline void writeReducedBasis(
             __FILE__,
             __LINE__);
 
+    writer.writeAttribute("/" + model, "basisDim", reducedDimension);
     writer.writeDataset("/" + model + "/basis", redBasis);
 }
 
@@ -77,6 +80,39 @@ inline void writeECSW(HDF5Writer& writer, const std::pair<Eigen::VectorXd, Eigen
 {
     writer.writeDataset("/" + group + "/ecsw_elements", ecswData.first);
     writer.writeDataset("/" + group + "/ecsw_weights", ecswData.second);
+}
+
+template <CellType cellType, std::size_t paramDim>
+void writeSAWECSW(HDF5Writer& writer, const SAW_ECSW<cellType, paramDim>& sawECSW, const std::string& group = "SAWECSW")
+{
+    writer.writeAttribute("/" + group, "smoothness", sawECSW.getSmoothness());
+    writer.writeAttribute("/" + group, "paramDim", paramDim);
+
+    const auto& elements = sawECSW.getElements();
+    std::vector<double> writableElements(elements.size());
+
+    for (std::size_t i(0); i < elements.size(); ++i)
+    {
+        writableElements[i] = static_cast<double>(elements[i]);
+    }
+
+    writer.writeDataset("/" + group + "/sawecsw_elements", writableElements);
+
+    const auto& paremeterTensorGrid = sawECSW.getParameters();
+
+    for (std::size_t i(0); i < paramDim; ++i)
+    {
+        writer.writeDataset("/" + group + "/parameters_i" + std::to_string(i), paremeterTensorGrid[i]);
+    }
+
+    const auto& trainingWeights = sawECSW.getTrainingWeights();
+
+    writer.writeAttribute("/" + group, "nSubspace", trainingWeights.size());
+
+    for (std::size_t i(0); i < trainingWeights.size(); ++i)
+    {
+        writer.writeDataset("/" + group + "/sawecsw_weights_i" + std::to_string(i), trainingWeights[i]);
+    }
 }
 
 inline void writeBorderConditions(HDF5Writer& writer, const ConstraintHandler& BCs)

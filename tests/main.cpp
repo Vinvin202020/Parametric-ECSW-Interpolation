@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <numeric>
 #include <vector>
+#include <limits>
 
 #include <mesh/mesh.hpp>
 #include <mesh/generators/HyperRectangleMeshGenerator.hpp>
@@ -33,9 +34,8 @@
 #include <Solvers/LinearSolvers.hpp>
 
 #include <ROMutilities/Sinkhorn.hpp>
-#include <ROMutilities/ECSWInterpolator.hpp>
-#include <ROMutilities/ECSWWeightInterpolator.hpp>
-#include <ROMutilities/ECSWPruning.hpp>
+#include <ROMutilities/Interpolator.hpp>
+#include <ROMutilities/ORBI.hpp>
 
 #include <Problems/FOM.hpp>
 #include <Problems/ROM.hpp>
@@ -1113,7 +1113,7 @@ void simulateReactionDiffusionSystem2D(
 template <CellType cellType>
 void simulateReactionDiffusionSystem2DHyperReduced(
     unsigned int nx, unsigned int ny, double d, double mu,
-    double lx = 1.0, double ly = 1.0, double xl = 0.0, double yd = 0.0)
+    double lx = 1.0, double ly = 1.0, double xl = 0.0, double yd = 0.0, double ECSWtol = 5e-4)
 {
     static constexpr int spatialDim = ReferenceCell<cellType>::spatialDim;
 
@@ -1200,24 +1200,12 @@ void simulateReactionDiffusionSystem2DHyperReduced(
         std::filesystem::path(PROJECT_ROOT) / "data" / "SimulationData" / "ReactionDiffusion" / "LocalPOD";
 
     std::ostringstream filename1;
-    filename1 << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << 1.0
+    filename1 << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << mu
              << "_d_" << d << ".h5";
 
-    std::ostringstream filename2;
-    filename2 << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << 1.5
-             << "_d_" << d << ".h5";
+    auto readerOnLifeSupport = std::make_unique<HDF5Reader>(inputDir / filename1.str());
 
-    HDF5Reader reader1(inputDir / filename1.str());
-    HDF5Reader reader2(inputDir / filename2.str());
-
-    auto snapshots1 = readSolutionEvolution(reader1, "fom").snapshots;
-    auto snapshots2 = readSolutionEvolution(reader2, "fom").snapshots;
-
-    Eigen::MatrixXd snapshotsForPOD(snapshots1.rows(), snapshots1.cols() + snapshots2.cols());
-
-    snapshotsForPOD << snapshots1, snapshots2;
-
-    const ReducedBasis redBasis(POD::compute(bcs.extractIndependent(snapshotsForPOD), 0.5e-4, true));
+    const ReducedBasis redBasis = readBasis(*readerOnLifeSupport);
 
     ReactionDiffusionROM<cellType> ROM(FESpace, bcs, d, mu, redBasis);
 
@@ -1244,16 +1232,10 @@ void simulateReactionDiffusionSystem2DHyperReduced(
     Eigen::MatrixXd ROM_snapshots = 
         bcs.reconstruct(redBasis.reconstruct(ROM_results.snapshots), ROM_results.times);
 
-    std::ostringstream filenameFOM;
-    filenameFOM << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << mu
-             << "_d_" << d << ".h5";
-
-    HDF5Reader readerFOM(inputDir / filenameFOM.str());
-
-    auto fomResults = readSolutionEvolution(readerFOM, "fom");
+    auto fomResults = readSolutionEvolution(*readerOnLifeSupport, "fom");
     fomResults.snapshots = bcs.extractIndependent(fomResults.snapshots);
 
-    ROM.hyperReduceNonlinearOperator(fomResults);
+    ROM.hyperReduceNonlinearOperator(fomResults, ECSWtol);
 
     start2 = std::chrono::steady_clock::now();
 
@@ -1271,9 +1253,14 @@ void simulateReactionDiffusionSystem2DHyperReduced(
         bcs.reconstruct(redBasis.reconstruct(hyperROM_results.snapshots), hyperROM_results.times);
 
     const std::filesystem::path outputDir =
-        std::filesystem::path(PROJECT_ROOT) / "data" / "SimulationData" / "ReactionDiffusion" / "GlobalPOD";
+        std::filesystem::path(PROJECT_ROOT) / "data" / "SimulationData" / "ReactionDiffusion" / "LocalPOD";
 
     //std::filesystem::create_directories(outputDir);
+
+    double PODtol = readerOnLifeSupport->readDoubleAttribute("/metadata", "POD_tolerance");
+
+    // Destroying the reader such that the writer can open the file
+    readerOnLifeSupport.reset();
 
     std::ostringstream filename;
     filename << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << mu
@@ -1287,10 +1274,11 @@ void simulateReactionDiffusionSystem2DHyperReduced(
     writeBorderConditions(writer, bcs);
 
     // Simulation data
+    writeSolutionEvolution(writer, bcs.reconstruct(fomResults.snapshots, fomResults.times), fomResults.times, "fom");
     writeSolutionEvolution(writer, ROM_snapshots, ROM_results.times, "rom");
     writeSolutionEvolution(writer, hyperROM_snapshots, hyperROM_results.times, "hyper_rom");
 
-    writeReducedBasis(writer, redBasis.matrix());
+    writeReducedBasis(writer, redBasis.fullMatrix(), redBasis.reducedDimension());
     
     auto ecswData = ROM.getElementWeightsForHDF5();
     writeECSW(writer, ecswData);
@@ -1298,13 +1286,17 @@ void simulateReactionDiffusionSystem2DHyperReduced(
     // PDE parameters
     writer.writeAttribute("/metadata", "diffusion", d);
     writer.writeAttribute("/metadata", "reaction_parameter", mu);
+    writer.writeAttribute("/metadata", "POD_tolerance", PODtol);
+    writer.writeAttribute("/metadata", "ECSW_tolerance", ECSWtol);
 }
 
 template <CellType cellType>
 void simulateReactionDiffusionSystem2DHyperReducedWithFOM(
     unsigned int nx, unsigned int ny, double d, double mu,
-    double lx = 1.0, double ly = 1.0, double xl = 0.0, double yd = 0.0)
+    double lx = 1.0, double ly = 1.0, double xl = 0.0, double yd = 0.0, double PODtol = 0.5e-4, double ECSWtol = 5e-4)
 {
+    cout << "------------------------ [Solving PDE for (mu, d) = (" << mu << ", " << d << ")] ------------------------" << endl;
+ 
     static constexpr int spatialDim = ReferenceCell<cellType>::spatialDim;
 
     StructuredMeshGenerator<spatialDim, cellType> meshGen({nx, ny}, {lx,ly}, {xl, yd});
@@ -1383,7 +1375,7 @@ void simulateReactionDiffusionSystem2DHyperReducedWithFOM(
 
     cout << "FOM Total solve time : " << totalTime << endl;
 
-    const ReducedBasis redBasis(POD::compute(FOM_results.snapshots, 0.5e-4, true));
+    const ReducedBasis redBasis(POD::compute(FOM_results.snapshots, PODtol, true));
 
     ReactionDiffusionROM<cellType> ROM(FESpace, bcs, d, mu, redBasis);
 
@@ -1410,7 +1402,7 @@ void simulateReactionDiffusionSystem2DHyperReducedWithFOM(
     Eigen::MatrixXd ROM_snapshots = 
         bcs.reconstruct(redBasis.reconstruct(ROM_results.snapshots), ROM_results.times);
 
-    ROM.hyperReduceNonlinearOperator(FOM_results);
+    ROM.hyperReduceNonlinearOperator(FOM_results, ECSWtol);
 
     Eigen::MatrixXd FOM_snapshots = bcs.reconstruct(FOM_results.snapshots, FOM_results.times);
 
@@ -1450,7 +1442,7 @@ void simulateReactionDiffusionSystem2DHyperReducedWithFOM(
     writeSolutionEvolution(writer, ROM_snapshots, ROM_results.times, "rom");
     writeSolutionEvolution(writer, hyperROM_snapshots, hyperROM_results.times, "hyper_rom");
 
-    writeReducedBasis(writer, redBasis.matrix());
+    writeReducedBasis(writer, redBasis.fullMatrix(), redBasis.reducedDimension());
     
     auto ecswData = ROM.getElementWeightsForHDF5();
     writeECSW(writer, ecswData);
@@ -1458,180 +1450,8 @@ void simulateReactionDiffusionSystem2DHyperReducedWithFOM(
     // PDE parameters
     writer.writeAttribute("/metadata", "diffusion", d);
     writer.writeAttribute("/metadata", "reaction_parameter", mu);
-}
-
-void testECSWInterpolator(double mu_1, double mu_2, const std::string& localOrGlobal = "LocalPOD")
-{
-    static constexpr unsigned int spatialDim = 2U;
-    static constexpr CellType cellType = CellType::QUADRILATERAL;
-
-    // Reading ECSW information for interpolation
-    const std::filesystem::path outputDir =
-        std::filesystem::path(PROJECT_ROOT) / "data" / "SimulationData" / "ReactionDiffusion" / localOrGlobal;
-
-    std::ostringstream filename1;
-    filename1 << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << mu_1
-              << "_d_" << 0.05 << ".h5";
-
-    const std::string fileName1 = outputDir / filename1.str();
-
-    HDF5Reader reader1(fileName1);
-
-    std::ostringstream filename2;
-    filename2 << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << mu_2
-              << "_d_" << 0.05 << ".h5";
-
-    const std::string fileName2 = outputDir / filename2.str();
-
-    HDF5Reader reader2(fileName2);
-
-    auto ecsw1 = readECSW(reader1);
-    auto ecsw2 = readECSW(reader2);
-
-    ECSW<cellType> refECSW(false);
-    refECSW.loadECSWInstance(ecsw1);
-    
-    ECSW<cellType> targetECSW(false);
-    targetECSW.loadECSWInstance(ecsw2);
-
-    Mesh<spatialDim> mesh = readMesh<spatialDim>(reader1);
-
-    ElementGeometry<cellType> geom(mesh);
-
-    ECSWInterpolator<cellType> interpol;
-
-    LinearProgramSolver OTSolver(true);
-
-    interpol.setup(OTSolver, geom, refECSW, targetECSW);
-
-    std::ostringstream filename;
-    filename << "results_sameECSW_mu_" << std::fixed << std::setprecision(3) << mu_1 << "_mu_" << mu_2 << ".h5";
-
-    HDF5Writer writer(outputDir / filename.str());
-
-    writeECSW(writer, refECSW.getElementWeightsForHDF5(), "ref");
-    writeECSW(writer, targetECSW.getElementWeightsForHDF5(), "target");
-
-    // Reading information to setup reaction diffusion ROM problem
-    const auto& FE = getFiniteElement<cellType>();
-
-    FiniteElementSpace<cellType> FESpace(mesh, FE, reader1.readSizeTAttribute("/FESpace", "numFields"));
-
-    auto initialCondition = [](size_t field, const Vector<spatialDim>& X, double t)
-    {
-        double x = X[0];
-        double y = X[1];
-
-        double r = sqrt(x * x + y * y);
-        
-        if (field == 0)
-            return tanh(r * cos(atan2(y,x) - r));
-        if (field == 1)
-            return tanh(r * sin(atan2(y,x) - r));
-        throw VerboseError("field superior to 1 is nonsensical here", __FILE__, __LINE__);
-    };
-
-    ConstraintHandler bcs = readConstraints(reader1);
-
-    DenseLUSolver denseLinSolver(false);
-
-    BackwardEuler<ReactionDiffusionROM<cellType>, DenseLUSolver> timeIntegratorROM(denseLinSolver);
-
-    const double dt = 5e-2;
-    const unsigned int numIter = 800;
-    const unsigned int snapshotFrequency = 4;
-
-    const double d = 0.05;
-
-    for (double t(0.0); t <= 1.0; t += 0.2)
-    {
-        // ECSW interpolation
-        ECSW<cellType> interpECSW = interpol.computeInterpolant(t);
-
-        std::ostringstream oss;
-        oss << std::fixed << std::setprecision(3) << t;
-
-        std::string s = oss.str();
-
-        const double mu = mu_1 + t * (mu_2 - mu_1);
-
-        std::ostringstream filename;
-        filename << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << mu
-                << "_d_" << d << ".h5";
-
-        // hyper ROM simulation
-        HDF5Reader reader(outputDir / filename.str());
-
-        const ReducedBasis redBasis = readBasis(reader);
-
-        ReactionDiffusionROM<cellType> ROM(FESpace, bcs, d, mu, redBasis);
-
-        std::ostringstream filenameECSW;
-        filenameECSW << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << 1.0
-                << "_d_" << d << ".h5";
-
-        // hyper ROM simulation
-        HDF5Reader readerECSW(outputDir / filenameECSW.str());
-
-        /*
-        std::ostringstream oss2;
-        oss2 << std::fixed << std::setprecision(3) << 0.2;
-
-        std::string s2 = oss2.str();
-
-        std::pair<Eigen::VectorXd, Eigen::VectorXd> temp = {readerECSW.readVector("interp_t_" + s2 + "/ecsw_elements"),
-            readerECSW.readVector("interp_t_" + s2 + "/ecsw_weights")};
-        */
-        ROM.loadECSWInstance(readECSW(readerECSW));
-        //ROM.loadECSWInstance(interpECSW.getElementWeightsForHDF5());
-
-        timeIntegratorROM.setup(ROM, dt);
-
-        const Eigen::VectorXd q_prev = 
-            redBasis.project(
-                bcs.extractIndependent(
-                    TestUtils::evaluateNodalSolution(FESpace, initialCondition, 0.0)
-                )
-            );
-
-        auto start = std::chrono::steady_clock::now();
-
-        const SimulationResult hyperROM_results = 
-            timeIntegratorROM.solve(ROM, q_prev, dt, numIter, snapshotFrequency);
-
-        auto end = std::chrono::steady_clock::now();
-
-        double totalTime =
-            std::chrono::duration<double>(end - start).count();
-
-        cout << "Total solve time for mu = " << mu << " : " << totalTime << endl;
-        cout << "Reduced basis dimension : " << redBasis.reducedDimension() 
-             << "; number of ECSW elements : " << ROM.getElementWeightsForHDF5().first.size() << endl;
-
-        Eigen::MatrixXd hyperROM_snapshots = 
-            bcs.reconstruct(redBasis.reconstruct(hyperROM_results.snapshots), hyperROM_results.times);
-
-        writeSolutionEvolution(writer, hyperROM_snapshots, hyperROM_results.times, "interp_t_" + s);
-
-        // Checking if the interpolated ECSW still approximate well the non linear form
-        const std::filesystem::path inputDir =
-            std::filesystem::path(PROJECT_ROOT) / "data" / "SimulationData" / "ReactionDiffusion" / "LocalPOD";
-        
-        std::ostringstream filenameFOM;
-        filenameFOM << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << mu
-                << "_d_" << d << ".h5";
-
-        HDF5Reader readerFOM(inputDir / filenameFOM.str());
-
-        SimulationResult FOM_Results = readSolutionEvolution(readerFOM, "fom");
-        FOM_Results.snapshots = bcs.extractIndependent(FOM_Results.snapshots);
-
-        double ecswResidual = ROM.computeRelativeResidualError(FOM_Results);
-
-        writeECSW(writer, ROM.getElementWeightsForHDF5(), "interp_t_" + s);
-
-        writer.writeAttribute("/interp_t_" + s, "ecsw_residual", ecswResidual);
-    }
+    writer.writeAttribute("/metadata", "POD_tolerance", PODtol);
+    writer.writeAttribute("/metadata", "ECSW_tolerance", ECSWtol);
 }
 
 void testECSWRobustnessToPerturbations()
@@ -1934,10 +1754,11 @@ void testPerturbedNNLS_for_ECSW()
     writeMesh(writer, mesh);
 }
 
-void testSAWECSW()
+void testSAWECSWOld(double ECSWTol = 5e-4)
 {
     static constexpr unsigned int spatialDim = 2U;
     static constexpr CellType cellType = CellType::QUADRILATERAL;
+    static constexpr std::size_t paramDim = 1;
 
     double d = 0.05;
     double muCommon = 1.0;
@@ -1974,9 +1795,13 @@ void testSAWECSW()
 
     ECSW<cellType> globalECSW(true);
 
-    std::vector<double> muTrain = {1.0, 1.1, 1.2, 1.3, 1.4, 1.5};
-    //double muTrain[6] = {1.0, 1.02, 1.04, 1.06, 1.08, 1.1};
+    std::vector<ReducedBasis> basisForORBI;
 
+    std::vector<double> muTrain = {1.0, 1.1, 1.2, 1.3, 1.34, 1.4, 1.46, 1.5}; //STABLE
+    //std::vector<double> muTrain = {1.0, 1.1, 1.2, 1.3, 1.4, 1.5}; //NOTSTABLE
+    //std::vector<double> muTrain = {1.0, 1.02, 1.04, 1.06, 1.08, 1.1};
+
+    Eigen::Index commonRank;
     int k = 0;
     for (double mu : muTrain)
     {
@@ -2016,18 +1841,424 @@ void testSAWECSW()
 
         if (k == 0)
         {
+            commonRank = redBasis.reducedDimension();
             globalECSW.constructTrainingData(redBasis, FESpace, bcs, redAssembler, FOM_snapshots, nonlinearOperator, nonlinearReactionForm);
         }   
         else
         {
-            globalECSW.enrichTrainingData(redBasis, FESpace, bcs, redAssembler, FOM_snapshots, nonlinearOperator, nonlinearReactionForm);
+            const ReducedBasis redBasisTrunc(redBasis.matrix().leftCols(commonRank));
+            ReducedAssembler<cellType> truncRedAssembler(FESpace, bcs, redBasisTrunc);
+
+            globalECSW.enrichTrainingData(redBasisTrunc, FESpace, bcs, truncRedAssembler, FOM_snapshots, nonlinearOperator, nonlinearReactionForm);
         }
+
+        basisForORBI.push_back(redBasis);
         ++k;
     }
 
     auto start = std::chrono::steady_clock::now();
 
-    globalECSW.computeElementWeights(3000, 5e-4);
+    globalECSW.computeElementWeights(FESpace.numElems(), ECSWTol);
+
+    auto end = std::chrono::steady_clock::now();
+
+    double totalTime = std::chrono::duration<double>(end - start).count();
+
+    cout << "Solve time of GLOBAL-ECSW : " << totalTime << endl;
+    
+    std::ostringstream filename;
+    filename << "testSAWECSWInterp.h5"; //STABLE
+    //filename << "testSAWECSWInterpNotStable.h5"; //NOTSTABLE
+    
+    /*
+    auto readerOnLifeSupport = std::make_unique<HDF5Reader>(outputDir / filename.str());
+
+    globalECSW.loadECSWInstance(readECSW(*readerOnLifeSupport, "global"));
+
+    readerOnLifeSupport.reset();
+    */
+
+    auto globalECSWSolution = globalECSW.getElementWeights();
+
+    std::vector<Eigen::Index> initialSupport(globalECSWSolution.size());
+
+    for (std::size_t i(0); i < initialSupport.size(); ++i)
+    {
+        initialSupport[i] = static_cast<Eigen::Index>(globalECSWSolution[i].element);
+    }
+
+    ECSW<cellType> localECSW(true);
+
+    //PiecewiseLinearInterpolator interpolator(muTrain);
+    TensorLagrangeInterpolator<paramDim> interpolator(muTrain, true);
+    //TensorLagrangeInterpolator<paramDim> interpolatorORBI({muTrain.front(), muTrain[3], muTrain.back()}, false);
+    PiecewiseLinearInterpolator interpolatorORBI(muTrain);
+
+    ORBI<paramDim> orbiInterpolator
+    (
+        basisForORBI,
+        interpolatorORBI
+    );
+
+    //std::vector<double> smoothnessParams = {300}; //Good for Lagrange
+    //std::vector<double> smoothnessParams = {1}; //Good for PL
+    //std::vector<double> smoothnessParams = {0}; //Limit case 0 penalization
+    //std::vector<double> smoothnessParams = {std::numeric_limits<double>::infinity()}; //Limit case infinite penalization
+    //std::vector<double> smoothnessParams = {0, 0.1, 1, 10, 100, 1000, 10000, std::numeric_limits<double>::infinity()};
+    std::vector<double> smoothnessParams = {std::numeric_limits<double>::infinity()};
+
+    std::vector<double> muTest = {
+        1.0, 1.02, 1.04, 1.06, 1.08,
+        1.1, 1.12, 1.14, 1.16, 1.18,
+        1.2, 1.22, 1.24, 1.26, 1.28,
+        1.3, 1.32, 1.34, 1.36, 1.38,
+        1.4, 1.42, 1.44, 1.46, 1.48, 1.5};
+
+    HDF5Writer writer(outputDir / filename.str());
+
+    writeMesh(writer, mesh);
+
+    writeECSW(writer, globalECSW.getElementWeightsForHDF5(), "global");
+
+    writer.writeDataset("/SAWECSW/training_parameters", muTrain);
+    writer.writeDataset("/SAWECSW/testing_parameters", muTest);
+
+    std::vector<double> residualsTheoreticalLB;
+    std::vector<double> residualsTheoreticalLBORBI;
+
+    std::vector<double> residualsGlobal;
+    std::vector<double> residualsGlobalORBI;
+
+    std::vector<double> projectorErrorORBI;
+
+    std::size_t smoothnessCount = 0;
+
+    for (double smoothness : smoothnessParams)
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1) << smoothness;
+
+        std::string lambda = oss.str();
+    
+        SAW_ECSW<cellType, paramDim> sawECSW(globalECSW, interpolator, smoothness, true);
+
+        cout << "Starting solve of SAW-ECSW for smoothness = " << lambda << endl;
+
+        auto start3 = std::chrono::steady_clock::now();
+
+        sawECSW.computeSubspaceAdaptiveWeights();
+
+        auto end3 = std::chrono::steady_clock::now();
+
+        double totalTime3 = std::chrono::duration<double>(end3 - start3).count();
+
+        cout << "Solve time of SAW-ECSW : " << totalTime3 << endl;
+
+        cout << "-------------------------------------------------------------------------"
+            << "---------------------------------" << endl;
+
+        std::size_t col(0);
+        std::vector<double> residualsNobileSAW;
+        std::vector<double> residualsNobileSAWORBI;
+
+        for (double mu : muTest)
+        {
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(2) << mu;
+
+            std::string s = oss.str();
+
+            std::ostringstream filename;
+            filename << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << mu
+                    << "_d_" << d << ".h5";
+
+            const std::string fileName = outputDir / filename.str();
+
+            HDF5Reader reader(fileName);
+
+            const ReducedBasis redBasis = readBasis(reader);
+            const ReducedBasis truncRedBasis(redBasis.matrix().leftCols(commonRank));
+
+            ReducedAssembler<cellType> redAssembler(FESpace, bcs, truncRedBasis);
+
+            auto FOM_snapshots = readSolutionEvolution(reader, "fom");
+
+            FOM_snapshots.snapshots = bcs.extractIndependent(FOM_snapshots.snapshots);
+
+            auto nonlinearReactionForm = [&](
+                std::size_t testField,
+                const auto& phi_i,
+                const auto& u_elem,
+                const Vector<ReferenceCell<cellType>::spatialDim>& x)
+            {
+                const double u = u_elem.values[0];
+                const double v = u_elem.values[1];
+                const double norm_ = u * u + v * v;
+                if (testField == 0)
+                {
+                    return ((1 - norm_) * u + mu * norm_ * v) * phi_i.value;
+                }else
+                {
+                    return (-mu * norm_ * u + (1 - norm_) * v) * phi_i.value;
+                }
+            };
+
+            localECSW.constructTrainingData(truncRedBasis, FESpace, bcs, redAssembler, FOM_snapshots, nonlinearOperator, nonlinearReactionForm);
+
+            localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5(mu));
+
+            residualsNobileSAW.push_back(localECSW.computeRelativeResidualError());
+
+            writeECSW(writer, localECSW.getElementWeightsForHDF5(), "lambda=" + lambda + "_mu=" + s);
+
+            const ReducedBasis orbiRedBasis = orbiInterpolator.getInterpolatedBasis(mu);
+
+            ReducedAssembler<cellType> orbiRedAssembler(FESpace, bcs, orbiRedBasis);
+
+            if (smoothnessCount == 0)
+            {
+                localECSW.loadECSWInstance(globalECSW.getElementWeightsForHDF5());
+
+                residualsGlobal.push_back(localECSW.computeRelativeResidualError());
+
+                localECSW.computeElementWeightsOnSupport(initialSupport);
+
+                writeECSW(writer, localECSW.getElementWeightsForHDF5(), "LowerBound_mu=" + s);
+
+                residualsTheoreticalLB.push_back(localECSW.computeRelativeResidualError());
+
+                const Eigen::MatrixXd& X_orbi = orbiRedBasis.matrix();
+                const Eigen::MatrixXd X_pod = redBasis.matrix().leftCols(commonRank);
+
+                const double error = (X_orbi * X_orbi.transpose() - X_pod * X_pod.transpose()).norm() / std::sqrt(2.0 * commonRank);
+
+                projectorErrorORBI.push_back(error);
+            }
+
+            std::cout << "Normalized Frobenius projector distance between ORBI and True: " << projectorErrorORBI[col] << std::endl;
+
+            localECSW.constructTrainingData(orbiRedBasis, FESpace, bcs, orbiRedAssembler, FOM_snapshots, nonlinearOperator, nonlinearReactionForm);
+
+            localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5(mu));
+
+            residualsNobileSAWORBI.push_back(localECSW.computeRelativeResidualError());
+
+            if (smoothnessCount == 0)
+            {
+                localECSW.loadECSWInstance(globalECSW.getElementWeightsForHDF5());
+
+                residualsGlobalORBI.push_back(localECSW.computeRelativeResidualError());
+
+                localECSW.computeElementWeightsOnSupport(initialSupport);
+
+                writeECSW(writer, localECSW.getElementWeightsForHDF5(), "OrbiLowerBound_mu=" + s);
+
+                residualsTheoreticalLBORBI.push_back(localECSW.computeRelativeResidualError());
+            }
+
+            /*
+            const double nearestMu = *std::min_element(
+                muTrain.begin(), muTrain.end(),
+                [mu](double a, double b) {
+                    return std::abs(a - mu) < std::abs(b - mu);
+                });
+
+            std::ostringstream filenameNearest;
+            filenameNearest << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << nearestMu
+                    << "_d_" << d << ".h5";
+
+            const std::string fileNameNearest = outputDir / filenameNearest.str();
+
+            HDF5Reader readerNearest(fileNameNearest);
+
+            localECSW.loadECSWInstance(readECSW(readerNearest));
+            
+            residualsLocalCluster.push_back(localECSW.computeRelativeResidualError());
+
+            cout << "Nearest-Local-ECSW relative residual error for mu = " << mu << " and "
+                << localECSW.getNumElem() << " elements : " << residualsLocalCluster[col] << endl;
+            */
+
+            cout << "SAW-ECSW relative residual error for mu = " << mu << " and "
+                << localECSW.getNumElem() << " elements : " << residualsNobileSAW[col] << endl;
+
+            cout << "Global-ECSW relative residual error for mu = " << mu << " and "
+                << localECSW.getNumElem() << " elements : " << residualsGlobal[col] << endl;
+
+
+            cout << "Theoretical Lowerbound relative residual error for mu = " << mu << " and "
+                 << localECSW.getNumElem() << " elements : " << residualsTheoreticalLB[col] << endl;
+
+            cout << "-------------------------------------------------------------------------"
+                 << "---------------------------------" << endl;
+
+            ++col;
+        }
+
+        if (smoothnessCount == 0)
+        {
+            writer.writeDataset("/SAWECSW/global_residual", residualsGlobal);
+            writer.writeDataset("/SAWECSW/TheoreticalLB_residual", residualsTheoreticalLB);
+
+            writer.writeDataset("/SAWECSW/Orbiglobal_residual", residualsGlobalORBI);
+            writer.writeDataset("/SAWECSW/OrbiTheoreticalLB_residual", residualsTheoreticalLBORBI);
+
+            writer.writeDataset("/SAWECSW/OrbiProjectorError", projectorErrorORBI);
+        }
+
+        writer.writeDataset("/SAWECSW/SAW_residual_lambda=" + lambda, residualsNobileSAW);
+        writer.writeDataset("/SAWECSW/OrbiSAW_residual_lambda=" + lambda, residualsNobileSAWORBI);
+        ++smoothnessCount;
+    }
+}
+
+template <std::size_t paramDim>
+void testSAWECSWTruePOD(
+    const std::array<std::vector<double>, paramDim>& trainParameters,
+    const std::array<std::vector<double>, paramDim>& testParameters,
+    const std::vector<double>& smoothnessParams,
+    const std::string& outputFilename = "testSAWInterpTrue.h5",
+    const std::array<double, 2> fixedParams = {1.0, 0.05},
+    const std::string& parameterToInterpolate = "mu", // Only usefull if paramDim == 1
+    double ECSWTol = 5e-4)
+{
+    static constexpr unsigned int spatialDim = 2U;
+    static constexpr CellType cellType = CellType::QUADRILATERAL;
+
+    // Reading ECSW information for interpolation
+    const std::filesystem::path outputDir =
+        std::filesystem::path(PROJECT_ROOT) / "data" / "SimulationData" / "ReactionDiffusion" / "LocalPOD";
+
+    std::ostringstream filename1;
+    filename1 << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << fixedParams[0]
+              << "_d_" << fixedParams[1] << ".h5";
+
+    const std::string fileName1 = outputDir / filename1.str();
+
+    HDF5Reader reader1(fileName1);
+
+    Mesh<spatialDim> mesh = readMesh<spatialDim>(reader1);
+
+    ElementGeometry<cellType> geom(mesh);
+
+    const auto& FE = getFiniteElement<cellType>();
+
+    FiniteElementSpace<cellType> FESpace(mesh, FE, reader1.readSizeTAttribute("/FESpace", "numFields"));
+
+    ConstraintHandler bcs = readConstraints(reader1);
+
+    const QuadratureRule<cellType>& quadrature = getQuadrature<cellType>();
+
+    ElementEvaluator<cellType> elemEvaluator(FESpace, ElementGeometry<cellType>(mesh), quadrature);
+
+    ElementIntegrator<cellType> integrator(elemEvaluator);
+
+    LocalNonlinearOperator<cellType> nonlinearOperator(elemEvaluator, integrator);
+
+    ECSW<cellType> globalECSW(true);
+
+    struct TrainingPoint
+    {
+        double mu;
+        double d;
+        ReducedBasis pod;
+    };
+
+    std::vector<TrainingPoint> trainingData;
+
+    auto loadTrainingPoint = [&](double mu, double d)
+    {
+        std::ostringstream filename;
+        filename << "results_hyperRed_mu_" << std::fixed
+                << std::setprecision(3) << mu
+                << "_d_" << d << ".h5";
+
+        const std::string fileName = outputDir / filename.str();
+
+        HDF5Reader reader(fileName);
+        ReducedBasis pod = readBasis(reader);
+
+        trainingData.push_back({mu, d, std::move(pod)});
+    };
+
+    if constexpr (paramDim == 1)
+    {
+        for (double param : trainParameters[0])
+        {
+            double mu = fixedParams[0];
+            double d = fixedParams[1];
+
+            if (parameterToInterpolate == "mu")
+                mu = param;
+            else if (parameterToInterpolate == "d")
+                d = param;
+            else
+                throw std::invalid_argument("parameterToInterpolate must be 'mu' or 'd'.");
+
+            loadTrainingPoint(mu, d);
+        }
+    }
+    else if constexpr (paramDim == 2)
+    {
+        for (double d : trainParameters[1])
+            for (double mu : trainParameters[0])
+                loadTrainingPoint(mu, d);
+    }
+
+    auto processTrainingPoint = [&](std::size_t i)
+    {
+        const auto& point = trainingData[i];
+        const auto& redBasis = point.pod;
+
+        std::ostringstream filename;
+        filename << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << point.mu
+                << "_d_" << point.d << ".h5";
+
+        const std::string fileName = outputDir / filename.str();
+
+        HDF5Reader reader(fileName);
+
+        auto FOM_snapshots = readSolutionEvolution(reader, "fom");
+        FOM_snapshots.snapshots = bcs.extractIndependent(FOM_snapshots.snapshots);
+
+        ReducedAssembler<cellType> redAssembler(FESpace, bcs, redBasis);
+
+        auto nonlinearReactionForm = [&](
+            std::size_t testField,
+            const auto& phi_i,
+            const auto& u_elem,
+            const Vector<ReferenceCell<cellType>::spatialDim>& x)
+        {
+            const double u = u_elem.values[0];
+            const double v = u_elem.values[1];
+            const double norm_ = u * u + v * v;
+
+            if (testField == 0)
+                return ((1 - norm_) * u + point.mu * norm_ * v) * phi_i.value;
+            else
+                return (-point.mu * norm_ * u + (1 - norm_) * v) * phi_i.value;
+        };
+
+        if (i == 0)
+        {
+            globalECSW.constructTrainingData(
+                redBasis, FESpace, bcs, redAssembler, FOM_snapshots,
+                nonlinearOperator, nonlinearReactionForm);
+        }
+        else
+        {
+            globalECSW.enrichTrainingData(
+                redBasis, FESpace, bcs, redAssembler, FOM_snapshots,
+                nonlinearOperator, nonlinearReactionForm);
+        }
+    };
+
+    for (std::size_t i(0); i < trainingData.size(); ++i)
+        processTrainingPoint(i);
+
+    auto start = std::chrono::steady_clock::now();
+
+    globalECSW.computeElementWeights(FESpace.numElems(), ECSWTol);
 
     auto end = std::chrono::steady_clock::now();
 
@@ -2043,61 +2274,379 @@ void testSAWECSW()
     {
         initialSupport[i] = static_cast<Eigen::Index>(globalECSWSolution[i].element);
     }
-    
-    auto start2 = std::chrono::steady_clock::now();
 
-    auto elementsAndAdaptiveWeights = globalECSW.computeSubspaceAdaptiveWeights(3000, 5e-4, initialSupport);
+    ECSW<cellType> localECSW(false);
 
-    auto end2 = std::chrono::steady_clock::now();
-
-    double totalTime2 = std::chrono::duration<double>(end2 - start2).count();
-
-    cout << "Solve time of SAW-ECSW : " << totalTime2 << endl;
-
-    Eigen::VectorXd idsEigen(elementsAndAdaptiveWeights.first.size());
-
-    for (std::size_t i = 0; i < idsEigen.size(); ++i)
-        idsEigen(static_cast<Eigen::Index>(i)) = static_cast<double>(elementsAndAdaptiveWeights.first[i]);
+    //PiecewiseLinearInterpolator interpolator(muTrain);
+    TensorLagrangeInterpolator<paramDim> interpolator(trainParameters, true);
 
     std::ostringstream filename;
-    filename << "testSAWECSWInterp.h5";
+    filename << outputFilename;
 
     HDF5Writer writer(outputDir / filename.str());
 
     writeMesh(writer, mesh);
 
-    ECSW<cellType> localECSW(true);
+    writeECSW(writer, globalECSW.getElementWeightsForHDF5(), "global");
 
-    PCHIP pchipInterp;
+    auto buildParameterMatrix = [&](const auto& parameters)
+    {
+        std::size_t numPoints = 1;
+        for (const auto& values : parameters)
+            numPoints *= values.size();
 
-    pchipInterp.fit(muTrain, elementsAndAdaptiveWeights.second);
+        Eigen::MatrixXd parameterMatrix(numPoints, 2);
 
-    PiecewiseLinearInterp piecewiseInterp;
+        if constexpr (paramDim == 1)
+        {
+            for (std::size_t i = 0; i < parameters[0].size(); ++i)
+            {
+                double mu = fixedParams[0];
+                double d  = fixedParams[1];
 
-    piecewiseInterp.fit(muTrain, std::move(elementsAndAdaptiveWeights.second));
+                if (parameterToInterpolate == "mu")
+                    mu = parameters[0][i];
+                else if (parameterToInterpolate == "d")
+                    d = parameters[0][i];
+                else
+                    throw std::invalid_argument(
+                        "parameterToInterpolate must be 'mu' or 'd'.");
 
-    std::vector<double> muTest = {1.0, 1.02, 1.04, 1.06, 1.08, 1.1, 1.2, 1.3, 1.4, 1.5};
+                parameterMatrix(i, 0) = mu;
+                parameterMatrix(i, 1) = d;
+            }
+        }
+        else if constexpr (paramDim == 2)
+        {
+            std::size_t i = 0;
 
-    cout << "-------------------------------------------------------------------------" << endl;
+            // Match the tensor-product ordering: mu varies fastest.
+            for (double d : parameters[1])
+            {
+                for (double mu : parameters[0])
+                {
+                    parameterMatrix(i, 0) = mu;
+                    parameterMatrix(i, 1) = d;
+                    ++i;
+                }
+            }
+        }
 
-    std::size_t col(0);
-    for (double mu : muTest)
+        return parameterMatrix;
+    };
+
+    writer.writeDataset(
+        "/SAWECSW/training_parameters",
+        buildParameterMatrix(trainParameters));
+
+    writer.writeDataset(
+        "/SAWECSW/testing_parameters",
+        buildParameterMatrix(testParameters));
+
+
+    struct TestingPoint
+    {
+        double mu;
+        double d;
+    };
+
+    std::vector<TestingPoint> testingData;
+
+    auto loadTestingPoint = [&](double mu, double d)
+    {
+        testingData.push_back({mu, d});
+    };
+
+    if constexpr (paramDim == 1)
+    {
+        for (double param : testParameters[0])
+        {
+            double mu = fixedParams[0];
+            double d = fixedParams[1];
+
+            if (parameterToInterpolate == "mu")
+                mu = param;
+            else if (parameterToInterpolate == "d")
+                d = param;
+            else
+                throw std::invalid_argument("parameterToInterpolate must be 'mu' or 'd'.");
+
+            loadTestingPoint(mu, d);
+        }
+    }
+    else if constexpr (paramDim == 2)
+    {
+        for (double d : testParameters[1])
+            for (double mu : testParameters[0])
+                loadTestingPoint(mu, d);
+    }
+
+    std::vector<double> residualsTheoreticalLB;
+
+    std::vector<double> residualsGlobal;
+
+    std::size_t smoothnessCount = 0;
+
+    for (double smoothness : smoothnessParams)
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(3) << smoothness;
+
+        std::string lambda = oss.str();
+    
+        SAW_ECSW<cellType, paramDim> sawECSW(globalECSW, interpolator, smoothness, true);
+
+        cout << "Starting solve of SAW-ECSW for smoothness = " << lambda << endl;
+
+        auto start3 = std::chrono::steady_clock::now();
+
+        sawECSW.computeSubspaceAdaptiveWeights();
+
+        auto end3 = std::chrono::steady_clock::now();
+
+        double totalTime3 = std::chrono::duration<double>(end3 - start3).count();
+
+        cout << "Solve time of SAW-ECSW : " << totalTime3 << endl;
+
+        cout << "-------------------------------------------------------------------------"
+             << "---------------------------------" << endl;
+
+        std::size_t col(0);
+        std::vector<double> residualsNobileSAW;
+
+        for (std::size_t i(0); i < testingData.size(); ++i)
+        {
+            const auto& point = testingData[i];
+
+            std::ostringstream filename;
+            filename << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << point.mu
+                    << "_d_" << point.d << ".h5";
+
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(3) << point.mu;
+
+            std::string s_mu = oss.str();
+
+            std::ostringstream oss2;
+            oss2 << std::fixed << std::setprecision(3) << point.d;
+
+            std::string s_d = oss2.str();
+
+            const std::string fileName = outputDir / filename.str();
+
+            HDF5Reader reader(fileName);
+
+            const ReducedBasis redBasis = readBasis(reader);
+
+            ReducedAssembler<cellType> redAssembler(FESpace, bcs, redBasis);
+
+            auto FOM_snapshots = readSolutionEvolution(reader, "fom");
+
+            FOM_snapshots.snapshots = bcs.extractIndependent(FOM_snapshots.snapshots);
+
+            auto nonlinearReactionForm = [&](
+                std::size_t testField,
+                const auto& phi_i,
+                const auto& u_elem,
+                const Vector<ReferenceCell<cellType>::spatialDim>& x)
+            {
+                const double u = u_elem.values[0];
+                const double v = u_elem.values[1];
+                const double norm_ = u * u + v * v;
+                if (testField == 0)
+                {
+                    return ((1 - norm_) * u + point.mu * norm_ * v) * phi_i.value;
+                }else
+                {
+                    return (-point.mu * norm_ * u + (1 - norm_) * v) * phi_i.value;
+                }
+            };
+
+            localECSW.constructTrainingData(redBasis, FESpace, bcs, redAssembler, FOM_snapshots, nonlinearOperator, nonlinearReactionForm);
+
+            if constexpr (paramDim == 1)
+            {
+                if (parameterToInterpolate == "mu")
+                {
+                    localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5(point.mu));
+                }else
+                {
+                    localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5(point.d));
+                }
+            }
+            else
+            {
+                localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5({point.mu, point.d}));
+            }
+
+            residualsNobileSAW.push_back(localECSW.computeRelativeResidualError());
+
+            writeECSW(writer, localECSW.getElementWeightsForHDF5(), "lambda=" + lambda + "_mu=" + s_mu + "_d=" + s_d);
+
+            if (smoothnessCount == 0)
+            {
+                localECSW.loadECSWInstance(globalECSW.getElementWeightsForHDF5());
+
+                residualsGlobal.push_back(localECSW.computeRelativeResidualError());
+
+                localECSW.computeElementWeightsOnSupport(initialSupport);
+
+                writeECSW(writer, localECSW.getElementWeightsForHDF5(), "LowerBound_mu=" + s_mu + "_d=" + s_d);
+
+                residualsTheoreticalLB.push_back(localECSW.computeRelativeResidualError());
+            }
+
+            cout << "SAW-ECSW relative residual error for (mu, d) = (" 
+                 << point.mu << "," << point.d  << ") : " << residualsNobileSAW[col] << endl;
+
+            cout << "Global-ECSW relative residual error for (mu, d) = (" 
+                 << point.mu << "," << point.d  << ") : " << residualsGlobal[col] << endl;
+
+            cout << "Theoretical Lowerbound relative residual error for (mu, d) = (" 
+                 << point.mu << "," << point.d  << ") : " << residualsTheoreticalLB[col] << endl;
+
+            cout << "-------------------------------------------------------------------------"
+                 << "---------------------------------" << endl;
+
+            ++col;
+        }
+
+        if (smoothnessCount == 0)
+        {
+            writer.writeDataset("/SAWECSW/global_residual", residualsGlobal);
+            writer.writeDataset("/SAWECSW/TheoreticalLB_residual", residualsTheoreticalLB);
+        }
+
+        writer.writeDataset("/SAWECSW/SAW_residual_lambda=" + lambda, residualsNobileSAW);
+        ++smoothnessCount;
+    }
+}
+
+template <std::size_t paramDim>
+void testSAWECSWOrbi(
+    const std::array<std::vector<double>, paramDim>& trainParameters,
+    const std::array<std::vector<double>, paramDim>& testParameters,
+    const std::vector<double>& smoothnessParams,
+    const std::string& outputFilename = "testSAWInterpOrbi.h5",
+    const std::array<double, 2> fixedParams = {1.0, 0.05},
+    const std::string& parameterToInterpolate = "mu", // Only usefull if paramDim == 1
+    double ECSWTol = 5e-4)
+{
+    static constexpr unsigned int spatialDim = 2U;
+    static constexpr CellType cellType = CellType::QUADRILATERAL;
+
+    // Reading ECSW information for interpolation
+    const std::filesystem::path outputDir =
+        std::filesystem::path(PROJECT_ROOT) / "data" / "SimulationData" / "ReactionDiffusion" / "LocalPOD";
+
+    std::ostringstream filename1;
+    filename1 << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << fixedParams[0]
+              << "_d_" << fixedParams[1] << ".h5";
+
+    const std::string fileName1 = outputDir / filename1.str();
+
+    HDF5Reader reader1(fileName1);
+
+    Mesh<spatialDim> mesh = readMesh<spatialDim>(reader1);
+
+    ElementGeometry<cellType> geom(mesh);
+
+    const auto& FE = getFiniteElement<cellType>();
+
+    FiniteElementSpace<cellType> FESpace(mesh, FE, reader1.readSizeTAttribute("/FESpace", "numFields"));
+
+    ConstraintHandler bcs = readConstraints(reader1);
+
+    const QuadratureRule<cellType>& quadrature = getQuadrature<cellType>();
+
+    ElementEvaluator<cellType> elemEvaluator(FESpace, ElementGeometry<cellType>(mesh), quadrature);
+
+    ElementIntegrator<cellType> integrator(elemEvaluator);
+
+    LocalNonlinearOperator<cellType> nonlinearOperator(elemEvaluator, integrator);
+
+    ECSW<cellType> globalECSW(true);
+
+    struct TrainingPoint
+    {
+        double mu;
+        double d;
+        ReducedBasis pod;
+    };
+
+    std::vector<TrainingPoint> trainingData;
+
+    auto loadTrainingPoint = [&](double mu, double d)
     {
         std::ostringstream filename;
-        filename << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << mu
+        filename << "results_hyperRed_mu_" << std::fixed
+                << std::setprecision(3) << mu
                 << "_d_" << d << ".h5";
 
         const std::string fileName = outputDir / filename.str();
 
         HDF5Reader reader(fileName);
+        ReducedBasis pod = readBasis(reader);
 
-        const ReducedBasis redBasis = readBasis(reader);
+        trainingData.push_back({mu, d, std::move(pod)});
+    };
 
-        ReducedAssembler<cellType> redAssembler(FESpace, bcs, redBasis);
+    if constexpr (paramDim == 1)
+    {
+        for (double param : trainParameters[0])
+        {
+            double mu = fixedParams[0];
+            double d = fixedParams[1];
+
+            if (parameterToInterpolate == "mu")
+                mu = param;
+            else if (parameterToInterpolate == "d")
+                d = param;
+            else
+                throw std::invalid_argument("parameterToInterpolate must be 'mu' or 'd'.");
+
+            loadTrainingPoint(mu, d);
+        }
+    }
+    else if constexpr (paramDim == 2)
+    {
+        for (double d : trainParameters[1])
+            for (double mu : trainParameters[0])
+                loadTrainingPoint(mu, d);
+    }
+
+    std::vector<ReducedBasis> trainingBases;
+
+    std::size_t commonRank = 0;
+
+    for (const auto& point : trainingData)
+        commonRank = std::max(commonRank, point.pod.reducedDimension());
+
+    for (const auto& point : trainingData)
+    {
+        ReducedBasis pod = point.pod;
+
+        pod.setReducedDimension(commonRank);
+        trainingBases.push_back(std::move(pod));
+    }
+
+    auto processTrainingPoint = [&](std::size_t i)
+    {
+        const auto& point = trainingData[i];
+        const auto& redBasis = trainingBases[i];
+
+        std::ostringstream filename;
+        filename << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << point.mu
+                << "_d_" << point.d << ".h5";
+
+        const std::string fileName = outputDir / filename.str();
+
+        HDF5Reader reader(fileName);
 
         auto FOM_snapshots = readSolutionEvolution(reader, "fom");
-
         FOM_snapshots.snapshots = bcs.extractIndependent(FOM_snapshots.snapshots);
+
+        ReducedAssembler<cellType> redAssembler(FESpace, bcs, redBasis);
 
         auto nonlinearReactionForm = [&](
             std::size_t testField,
@@ -2108,95 +2657,804 @@ void testSAWECSW()
             const double u = u_elem.values[0];
             const double v = u_elem.values[1];
             const double norm_ = u * u + v * v;
+
             if (testField == 0)
-            {    
-                return ((1 - norm_) * u + mu * norm_ * v) * phi_i.value;
-            }else
-            {
-                return (-mu * norm_ * u + (1 - norm_) * v) * phi_i.value;
-            }
+                return ((1 - norm_) * u + point.mu * norm_ * v) * phi_i.value;
+            else
+                return (-point.mu * norm_ * u + (1 - norm_) * v) * phi_i.value;
         };
 
-        localECSW.constructTrainingData(redBasis, FESpace, bcs, redAssembler, FOM_snapshots, nonlinearOperator, nonlinearReactionForm);
+        globalECSW.constructTrainingData(
+            redBasis, FESpace, bcs, redAssembler, FOM_snapshots,
+            nonlinearOperator, nonlinearReactionForm);
+    };
 
-        localECSW.loadECSWInstance({idsEigen, piecewiseInterp.evaluate(mu)});
-        //localECSW.loadECSWInstance({idsEigen, elementsAndAdaptiveWeights.second[col]});
+    for (std::size_t i(0); i < trainingData.size(); ++i)
+        processTrainingPoint(i);
 
-        std::ostringstream oss;
-        oss << std::fixed << std::setprecision(2) << mu;
+    auto start = std::chrono::steady_clock::now();
 
-        std::string s = oss.str();
+    globalECSW.computeElementWeights(FESpace.numElems(), ECSWTol);
 
-        cout << "SAW-ECSW (piecewise linear) relative residual error for mu = " << mu << " : " << localECSW.computeRelativeResidualError() << endl;
+    auto end = std::chrono::steady_clock::now();
 
-        localECSW.loadECSWInstance({idsEigen, pchipInterp.evaluate(mu)});
+    double totalTime = std::chrono::duration<double>(end - start).count();
 
-        writeECSW(writer, localECSW.getElementWeightsForHDF5(), "mu_" + s);
+    cout << "Solve time of GLOBAL-ECSW : " << totalTime << endl;
 
-        cout << "SAW-ECSW (PCHIP) relative residual error for mu = " << mu << " : " << localECSW.computeRelativeResidualError() << endl;
+    auto globalECSWSolution = globalECSW.getElementWeights();
 
-        localECSW.loadECSWInstance(globalECSW.getElementWeightsForHDF5());
+    std::vector<Eigen::Index> initialSupport(globalECSWSolution.size());
 
-        cout << "Global-ECSW relative residual error for mu = " << mu << " : " << localECSW.computeRelativeResidualError() << endl;
-
-        /*
-        double muNearest;
-        if (t > 0.5)
-        {
-            muNearest = muTarget;
-        }
-        else
-        {
-            muNearest = muRef;
-        }
-
-        std::ostringstream filenameNearest;
-        filenameNearest << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << muNearest
-                << "_d_" << d << ".h5";
-
-        const std::string fileNameNearest = outputDir / filenameNearest.str();
-
-        HDF5Reader readerNearest(fileNameNearest);
-
-        localECSW.loadECSWInstance(readECSW(readerNearest));
-        */
-
-        const double nearestMu = *std::min_element(
-            muTrain.begin(), muTrain.end(),
-            [mu](double a, double b) {
-                return std::abs(a - mu) < std::abs(b - mu);
-            });
-
-        localECSW.loadECSWInstance({idsEigen, piecewiseInterp.evaluate(nearestMu)});
-
-        cout << "Nearest-ECSW relative residual error for mu = " << mu << " : " << localECSW.computeRelativeResidualError() << endl;
-
-        cout << "-------------------------------------------------------------------------" << endl;
-
-        ++col;
+    for (std::size_t i(0); i < initialSupport.size(); ++i)
+    {
+        initialSupport[i] = static_cast<Eigen::Index>(globalECSWSolution[i].element);
     }
 
+    ECSW<cellType> localECSW(false);
+
+    //PiecewiseLinearInterpolator interpolator(muTrain);
+    TensorLagrangeInterpolator<paramDim> interpolator(trainParameters, true);
+    TensorLagrangeInterpolator<paramDim> interpolatorORBI(trainParameters, false);
+    //PiecewiseLinearInterpolator interpolatorORBI(muTrain);
+
+    ORBI<paramDim> orbiInterpolator
+    (
+        trainingBases,
+        interpolatorORBI
+    );
+
+    std::ostringstream filename;
+    filename << outputFilename;
+
+    HDF5Writer writer(outputDir / filename.str());
+
+    writeMesh(writer, mesh);
+
     writeECSW(writer, globalECSW.getElementWeightsForHDF5(), "global");
+
+    auto buildParameterMatrix = [&](const auto& parameters)
+    {
+        std::size_t numPoints = 1;
+        for (const auto& values : parameters)
+            numPoints *= values.size();
+
+        Eigen::MatrixXd parameterMatrix(numPoints, 2);
+
+        if constexpr (paramDim == 1)
+        {
+            for (std::size_t i = 0; i < parameters[0].size(); ++i)
+            {
+                double mu = fixedParams[0];
+                double d  = fixedParams[1];
+
+                if (parameterToInterpolate == "mu")
+                    mu = parameters[0][i];
+                else if (parameterToInterpolate == "d")
+                    d = parameters[0][i];
+                else
+                    throw std::invalid_argument(
+                        "parameterToInterpolate must be 'mu' or 'd'.");
+
+                parameterMatrix(i, 0) = mu;
+                parameterMatrix(i, 1) = d;
+            }
+        }
+        else if constexpr (paramDim == 2)
+        {
+            std::size_t i = 0;
+
+            // Match the tensor-product ordering: mu varies fastest.
+            for (double d : parameters[1])
+            {
+                for (double mu : parameters[0])
+                {
+                    parameterMatrix(i, 0) = mu;
+                    parameterMatrix(i, 1) = d;
+                    ++i;
+                }
+            }
+        }
+
+        return parameterMatrix;
+    };
+
+    writer.writeDataset(
+        "/SAWECSW/training_parameters",
+        buildParameterMatrix(trainParameters));
+
+    writer.writeDataset(
+        "/SAWECSW/testing_parameters",
+        buildParameterMatrix(testParameters));
+
+    struct TestingPoint
+    {
+        double mu;
+        double d;
+    };
+
+    std::vector<TestingPoint> testingData;
+
+    auto loadTestingPoint = [&](double mu, double d)
+    {
+        testingData.push_back({mu, d});
+    };
+
+    if constexpr (paramDim == 1)
+    {
+        for (double param : testParameters[0])
+        {
+            double mu = fixedParams[0];
+            double d = fixedParams[1];
+
+            if (parameterToInterpolate == "mu")
+                mu = param;
+            else if (parameterToInterpolate == "d")
+                d = param;
+            else
+                throw std::invalid_argument("parameterToInterpolate must be 'mu' or 'd'.");
+
+            loadTestingPoint(mu, d);
+        }
+    }
+    else if constexpr (paramDim == 2)
+    {
+        for (double d : testParameters[1])
+            for (double mu : testParameters[0])
+                loadTestingPoint(mu, d);
+    }
+
+    std::vector<double> residualsTheoreticalLB;
+
+    std::vector<double> residualsGlobal;
+
+    std::vector<double> projectorErrorORBI;
+
+    std::size_t smoothnessCount = 0;
+
+    for (double smoothness : smoothnessParams)
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(3) << smoothness;
+
+        std::string lambda = oss.str();
+    
+        SAW_ECSW<cellType, paramDim> sawECSW(globalECSW, interpolator, smoothness, true);
+
+        cout << "Starting solve of SAW-ECSW for smoothness = " << lambda << endl;
+
+        auto start3 = std::chrono::steady_clock::now();
+
+        sawECSW.computeSubspaceAdaptiveWeights();
+
+        auto end3 = std::chrono::steady_clock::now();
+
+        double totalTime3 = std::chrono::duration<double>(end3 - start3).count();
+
+        cout << "Solve time of SAW-ECSW : " << totalTime3 << endl;
+
+        cout << "-------------------------------------------------------------------------"
+             << "---------------------------------" << endl;
+
+        std::size_t col(0);
+        std::vector<double> residualsNobileSAW;
+
+        for (std::size_t i(0); i < testingData.size(); ++i)
+        {
+            const auto& point = testingData[i];
+
+            std::ostringstream filename;
+            filename << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << point.mu
+                    << "_d_" << point.d << ".h5";
+
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(3) << point.mu;
+
+            std::string s_mu = oss.str();
+
+            std::ostringstream oss2;
+            oss2 << std::fixed << std::setprecision(3) << point.d;
+
+            std::string s_d = oss2.str();
+
+            const std::string fileName = outputDir / filename.str();
+
+            HDF5Reader reader(fileName);
+
+            ReducedBasis redBasis;
+
+            if constexpr (paramDim == 1)
+            {
+                if (parameterToInterpolate == "mu")
+                {
+                    redBasis = orbiInterpolator.getInterpolatedBasis(point.mu);
+                }else
+                {
+                    redBasis = orbiInterpolator.getInterpolatedBasis(point.d);
+                }
+            }
+            else
+            {
+                redBasis = orbiInterpolator.getInterpolatedBasis({point.mu, point.d});
+            }
+
+            ReducedAssembler<cellType> redAssembler(FESpace, bcs, redBasis);
+
+            auto FOM_snapshots = readSolutionEvolution(reader, "fom");
+
+            FOM_snapshots.snapshots = bcs.extractIndependent(FOM_snapshots.snapshots);
+
+            auto nonlinearReactionForm = [&](
+                std::size_t testField,
+                const auto& phi_i,
+                const auto& u_elem,
+                const Vector<ReferenceCell<cellType>::spatialDim>& x)
+            {
+                const double u = u_elem.values[0];
+                const double v = u_elem.values[1];
+                const double norm_ = u * u + v * v;
+                if (testField == 0)
+                {
+                    return ((1 - norm_) * u + point.mu * norm_ * v) * phi_i.value;
+                }else
+                {
+                    return (-point.mu * norm_ * u + (1 - norm_) * v) * phi_i.value;
+                }
+            };
+
+            localECSW.constructTrainingData(redBasis, FESpace, bcs, redAssembler, FOM_snapshots, nonlinearOperator, nonlinearReactionForm);
+
+            if constexpr (paramDim == 1)
+            {
+                if (parameterToInterpolate == "mu")
+                {
+                    localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5(point.mu));
+                }else
+                {
+                    localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5(point.d));
+                }
+            }
+            else
+            {
+                localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5({point.mu, point.d}));
+            }
+
+            residualsNobileSAW.push_back(localECSW.computeRelativeResidualError());
+
+            writeECSW(writer, localECSW.getElementWeightsForHDF5(), "lambda=" + lambda + "_mu=" + s_mu + "_d=" + s_d);
+
+            if (smoothnessCount == 0)
+            {
+                localECSW.loadECSWInstance(globalECSW.getElementWeightsForHDF5());
+
+                residualsGlobal.push_back(localECSW.computeRelativeResidualError());
+
+                localECSW.computeElementWeightsOnSupport(initialSupport);
+
+                writeECSW(writer, localECSW.getElementWeightsForHDF5(), "LowerBound_mu=" + s_mu + "_d=" + s_d);
+
+                residualsTheoreticalLB.push_back(localECSW.computeRelativeResidualError());
+
+                const Eigen::MatrixXd& X_orbi = redBasis.matrix();
+                const Eigen::MatrixXd X_pod = readBasis(reader).matrix().leftCols(X_orbi.cols());
+
+                const double error = (X_orbi * X_orbi.transpose() - X_pod * X_pod.transpose()).norm() / std::sqrt(2.0 * commonRank);
+
+                projectorErrorORBI.push_back(error);
+            }
+
+            std::cout << "Normalized Frobenius projector distance between ORBI and True: " << projectorErrorORBI[col] << std::endl;
+
+            cout << "SAW-ECSW relative residual error for (mu, d) = (" 
+                 << point.mu << "," << point.d  << ") : " << residualsNobileSAW[col] << endl;
+
+            cout << "Global-ECSW relative residual error for (mu, d) = (" 
+                 << point.mu << "," << point.d  << ") : " << residualsGlobal[col] << endl;
+
+            cout << "Theoretical Lowerbound relative residual error for (mu, d) = (" 
+                 << point.mu << "," << point.d  << ") : " << residualsTheoreticalLB[col] << endl;
+
+            cout << "-------------------------------------------------------------------------"
+                 << "---------------------------------" << endl;
+
+            ++col;
+        }
+
+        if (smoothnessCount == 0)
+        {
+            writer.writeDataset("/SAWECSW/global_residual", residualsGlobal);
+            writer.writeDataset("/SAWECSW/TheoreticalLB_residual", residualsTheoreticalLB);
+
+            writer.writeDataset("/SAWECSW/OrbiProjectorError", projectorErrorORBI);
+        }
+
+        writer.writeDataset("/SAWECSW/SAW_residual_lambda=" + lambda, residualsNobileSAW);
+        ++smoothnessCount;
+    }
+}
+
+template <std::size_t paramDim>
+void testSAWECSWGlobalPOD(
+    const std::array<std::vector<double>, paramDim>& trainParameters,
+    const std::array<std::vector<double>, paramDim>& testParameters,
+    const std::vector<double>& smoothnessParams,
+    const std::string& outputFilename = "testSAWInterpGlobal.h5",
+    const std::array<double, 2> fixedParams = {1.0, 0.05},
+    const std::string& parameterToInterpolate = "mu", // Only usefull if paramDim == 1
+    double ECSWTol = 5e-4)
+{
+    static constexpr unsigned int spatialDim = 2U;
+    static constexpr CellType cellType = CellType::QUADRILATERAL;
+
+    // Reading ECSW information for interpolation
+    const std::filesystem::path outputDir =
+        std::filesystem::path(PROJECT_ROOT) / "data" / "SimulationData" / "ReactionDiffusion" / "LocalPOD";
+
+    std::ostringstream filename1;
+    filename1 << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << fixedParams[0]
+              << "_d_" << fixedParams[1] << ".h5";
+
+    const std::string fileName1 = outputDir / filename1.str();
+
+    HDF5Reader reader1(fileName1);
+
+    Mesh<spatialDim> mesh = readMesh<spatialDim>(reader1);
+
+    ElementGeometry<cellType> geom(mesh);
+
+    const auto& FE = getFiniteElement<cellType>();
+
+    FiniteElementSpace<cellType> FESpace(mesh, FE, reader1.readSizeTAttribute("/FESpace", "numFields"));
+
+    ConstraintHandler bcs = readConstraints(reader1);
+
+    const QuadratureRule<cellType>& quadrature = getQuadrature<cellType>();
+
+    ElementEvaluator<cellType> elemEvaluator(FESpace, ElementGeometry<cellType>(mesh), quadrature);
+
+    ElementIntegrator<cellType> integrator(elemEvaluator);
+
+    LocalNonlinearOperator<cellType> nonlinearOperator(elemEvaluator, integrator);
+
+    ECSW<cellType> globalECSW(true);
+
+    struct TrainingPoint
+    {
+        double mu;
+        double d;
+        ReducedBasis pod;
+    };
+
+    std::vector<TrainingPoint> trainingData;
+
+    auto loadTrainingPoint = [&](double mu, double d)
+    {
+        std::ostringstream filename;
+        filename << "results_hyperRed_mu_" << std::fixed
+                << std::setprecision(3) << mu
+                << "_d_" << d << ".h5";
+
+        const std::string fileName = outputDir / filename.str();
+
+        HDF5Reader reader(fileName);
+        ReducedBasis pod = readBasis(reader);
+
+        trainingData.push_back({mu, d, std::move(pod)});
+    };
+
+    if constexpr (paramDim == 1)
+    {
+        for (double param : trainParameters[0])
+        {
+            double mu = fixedParams[0];
+            double d = fixedParams[1];
+
+            if (parameterToInterpolate == "mu")
+                mu = param;
+            else if (parameterToInterpolate == "d")
+                d = param;
+            else
+                throw std::invalid_argument("parameterToInterpolate must be 'mu' or 'd'.");
+
+            loadTrainingPoint(mu, d);
+        }
+    }
+    else if constexpr (paramDim == 2)
+    {
+        for (double d : trainParameters[1])
+            for (double mu : trainParameters[0])
+                loadTrainingPoint(mu, d);
+    }
+
+    Eigen::Index totalNumberOfColumns = 0;
+    for (std::size_t i(0); i < trainingData.size(); ++i)
+        totalNumberOfColumns+= trainingData[i].pod.reducedDimension();
+
+    Eigen::MatrixXd concatenatedBasis(
+        trainingData.front().pod.fullDimension(),
+        totalNumberOfColumns
+    );
+
+    std::size_t col = 0;
+
+    for (const auto& point : trainingData)
+    {
+        const auto& pod = point.pod.matrix();
+        concatenatedBasis.middleCols(col, pod.cols()) = pod;
+        col += pod.cols();
+    }
+
+    ReducedBasis globalBasis = POD::compute(
+        concatenatedBasis,
+        1e-16
+    );
+
+    auto processTrainingPoint = [&](std::size_t i)
+    {
+        const auto& point = trainingData[i];
+        const auto& redBasis = globalBasis;
+
+        std::ostringstream filename;
+        filename << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << point.mu
+                << "_d_" << point.d << ".h5";
+
+        const std::string fileName = outputDir / filename.str();
+
+        HDF5Reader reader(fileName);
+
+        auto FOM_snapshots = readSolutionEvolution(reader, "fom");
+        FOM_snapshots.snapshots = bcs.extractIndependent(FOM_snapshots.snapshots);
+
+        ReducedAssembler<cellType> redAssembler(FESpace, bcs, redBasis);
+
+        auto nonlinearReactionForm = [&](
+            std::size_t testField,
+            const auto& phi_i,
+            const auto& u_elem,
+            const Vector<ReferenceCell<cellType>::spatialDim>& x)
+        {
+            const double u = u_elem.values[0];
+            const double v = u_elem.values[1];
+            const double norm_ = u * u + v * v;
+
+            if (testField == 0)
+                return ((1 - norm_) * u + point.mu * norm_ * v) * phi_i.value;
+            else
+                return (-point.mu * norm_ * u + (1 - norm_) * v) * phi_i.value;
+        };
+
+        globalECSW.constructTrainingData(
+            redBasis, FESpace, bcs, redAssembler, FOM_snapshots,
+            nonlinearOperator, nonlinearReactionForm);
+    };
+
+    for (std::size_t i(0); i < trainingData.size(); ++i)
+        processTrainingPoint(i);
+
+    auto start = std::chrono::steady_clock::now();
+
+    globalECSW.computeElementWeights(FESpace.numElems(), ECSWTol);
+
+    auto end = std::chrono::steady_clock::now();
+
+    double totalTime = std::chrono::duration<double>(end - start).count();
+
+    cout << "Solve time of GLOBAL-ECSW : " << totalTime << endl;
+
+    auto globalECSWSolution = globalECSW.getElementWeights();
+
+    std::vector<Eigen::Index> initialSupport(globalECSWSolution.size());
+
+    for (std::size_t i(0); i < initialSupport.size(); ++i)
+    {
+        initialSupport[i] = static_cast<Eigen::Index>(globalECSWSolution[i].element);
+    }
+
+    ECSW<cellType> localECSW(false);
+
+    //PiecewiseLinearInterpolator interpolator(muTrain);
+    TensorLagrangeInterpolator<paramDim> interpolator(trainParameters, true);
+
+    std::ostringstream filename;
+    filename << outputFilename;
+
+    HDF5Writer writer(outputDir / filename.str());
+
+    writeMesh(writer, mesh);
+
+    writeECSW(writer, globalECSW.getElementWeightsForHDF5(), "global");
+
+    auto buildParameterMatrix = [&](const auto& parameters)
+    {
+        std::size_t numPoints = 1;
+        for (const auto& values : parameters)
+            numPoints *= values.size();
+
+        Eigen::MatrixXd parameterMatrix(numPoints, 2);
+
+        if constexpr (paramDim == 1)
+        {
+            for (std::size_t i = 0; i < parameters[0].size(); ++i)
+            {
+                double mu = fixedParams[0];
+                double d  = fixedParams[1];
+
+                if (parameterToInterpolate == "mu")
+                    mu = parameters[0][i];
+                else if (parameterToInterpolate == "d")
+                    d = parameters[0][i];
+                else
+                    throw std::invalid_argument(
+                        "parameterToInterpolate must be 'mu' or 'd'.");
+
+                parameterMatrix(i, 0) = mu;
+                parameterMatrix(i, 1) = d;
+            }
+        }
+        else if constexpr (paramDim == 2)
+        {
+            std::size_t i = 0;
+
+            // Match the tensor-product ordering: mu varies fastest.
+            for (double d : parameters[1])
+            {
+                for (double mu : parameters[0])
+                {
+                    parameterMatrix(i, 0) = mu;
+                    parameterMatrix(i, 1) = d;
+                    ++i;
+                }
+            }
+        }
+
+        return parameterMatrix;
+    };
+
+    writer.writeDataset(
+        "/SAWECSW/training_parameters",
+        buildParameterMatrix(trainParameters));
+
+    writer.writeDataset(
+        "/SAWECSW/testing_parameters",
+        buildParameterMatrix(testParameters));
+
+    struct TestingPoint
+    {
+        double mu;
+        double d;
+    };
+
+    std::vector<TestingPoint> testingData;
+
+    auto loadTestingPoint = [&](double mu, double d)
+    {
+        testingData.push_back({mu, d});
+    };
+
+    if constexpr (paramDim == 1)
+    {
+        for (double param : testParameters[0])
+        {
+            double mu = fixedParams[0];
+            double d = fixedParams[1];
+
+            if (parameterToInterpolate == "mu")
+                mu = param;
+            else if (parameterToInterpolate == "d")
+                d = param;
+            else
+                throw std::invalid_argument("parameterToInterpolate must be 'mu' or 'd'.");
+
+            loadTestingPoint(mu, d);
+        }
+    }
+    else if constexpr (paramDim == 2)
+    {
+        for (double d : testParameters[1])
+            for (double mu : testParameters[0])
+                loadTestingPoint(mu, d);
+    }
+
+    std::vector<double> residualsTheoreticalLB;
+
+    std::vector<double> residualsGlobal;
+
+    std::size_t smoothnessCount = 0;
+
+    for (double smoothness : smoothnessParams)
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(3) << smoothness;
+
+        std::string lambda = oss.str();
+    
+        SAW_ECSW<cellType, paramDim> sawECSW(globalECSW, interpolator, smoothness, true);
+
+        cout << "Starting solve of SAW-ECSW for smoothness = " << lambda << endl;
+
+        auto start3 = std::chrono::steady_clock::now();
+
+        sawECSW.computeSubspaceAdaptiveWeights();
+
+        auto end3 = std::chrono::steady_clock::now();
+
+        double totalTime3 = std::chrono::duration<double>(end3 - start3).count();
+
+        cout << "Solve time of SAW-ECSW : " << totalTime3 << endl;
+
+        cout << "-------------------------------------------------------------------------"
+             << "---------------------------------" << endl;
+
+        std::size_t col(0);
+        std::vector<double> residualsNobileSAW;
+
+        for (std::size_t i(0); i < testingData.size(); ++i)
+        {
+            const auto& point = testingData[i];
+
+            std::ostringstream filename;
+            filename << "results_hyperRed_mu_" << std::fixed << std::setprecision(3) << point.mu
+                    << "_d_" << point.d << ".h5";
+
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(3) << point.mu;
+
+            std::string s_mu = oss.str();
+
+            std::ostringstream oss2;
+            oss2 << std::fixed << std::setprecision(3) << point.d;
+
+            std::string s_d = oss2.str();
+
+            const std::string fileName = outputDir / filename.str();
+
+            HDF5Reader reader(fileName);
+
+            const ReducedBasis& redBasis = globalBasis;
+
+            ReducedAssembler<cellType> redAssembler(FESpace, bcs, redBasis);
+
+            auto FOM_snapshots = readSolutionEvolution(reader, "fom");
+
+            FOM_snapshots.snapshots = bcs.extractIndependent(FOM_snapshots.snapshots);
+
+            auto nonlinearReactionForm = [&](
+                std::size_t testField,
+                const auto& phi_i,
+                const auto& u_elem,
+                const Vector<ReferenceCell<cellType>::spatialDim>& x)
+            {
+                const double u = u_elem.values[0];
+                const double v = u_elem.values[1];
+                const double norm_ = u * u + v * v;
+                if (testField == 0)
+                {
+                    return ((1 - norm_) * u + point.mu * norm_ * v) * phi_i.value;
+                }else
+                {
+                    return (-point.mu * norm_ * u + (1 - norm_) * v) * phi_i.value;
+                }
+            };
+
+            localECSW.constructTrainingData(redBasis, FESpace, bcs, redAssembler, FOM_snapshots, nonlinearOperator, nonlinearReactionForm);
+
+            if constexpr (paramDim == 1)
+            {
+                if (parameterToInterpolate == "mu")
+                {
+                    localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5(point.mu));
+                }else
+                {
+                    localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5(point.d));
+                }
+            }
+            else
+            {
+                localECSW.loadECSWInstance(sawECSW.getElementWeightsForHDF5({point.mu, point.d}));
+            }
+
+            residualsNobileSAW.push_back(localECSW.computeRelativeResidualError());
+
+            writeECSW(writer, localECSW.getElementWeightsForHDF5(), "lambda=" + lambda + "_mu=" + s_mu + "_d=" + s_d);
+
+            if (smoothnessCount == 0)
+            {
+                localECSW.loadECSWInstance(globalECSW.getElementWeightsForHDF5());
+
+                residualsGlobal.push_back(localECSW.computeRelativeResidualError());
+
+                localECSW.computeElementWeightsOnSupport(initialSupport);
+
+                writeECSW(writer, localECSW.getElementWeightsForHDF5(), "LowerBound_mu=" + s_mu + "_d=" + s_d);
+
+                residualsTheoreticalLB.push_back(localECSW.computeRelativeResidualError());
+            }
+
+            cout << "SAW-ECSW relative residual error for (mu, d) = (" 
+                 << point.mu << "," << point.d  << ") : " << residualsNobileSAW[col] << endl;
+
+            cout << "Global-ECSW relative residual error for (mu, d) = (" 
+                 << point.mu << "," << point.d  << ") : " << residualsGlobal[col] << endl;
+
+            cout << "Theoretical Lowerbound relative residual error for (mu, d) = (" 
+                 << point.mu << "," << point.d  << ") : " << residualsTheoreticalLB[col] << endl;
+
+            cout << "-------------------------------------------------------------------------"
+                 << "---------------------------------" << endl;
+
+            ++col;
+        }
+
+        if (smoothnessCount == 0)
+        {
+            writer.writeDataset("/SAWECSW/global_residual", residualsGlobal);
+            writer.writeDataset("/SAWECSW/TheoreticalLB_residual", residualsTheoreticalLB);
+        }
+
+        writer.writeDataset("/SAWECSW/SAW_residual_lambda=" + lambda, residualsNobileSAW);
+        ++smoothnessCount;
+    }
 }
 
 int main()
 {
     try{
-        /*
         unsigned int nx = 60;
         unsigned int ny = 60;
         double Lx = 20.0;
         double Ly = 20.0;
         double bottomLeftx = -10.0;
         double bottomLefty = -10.0;
-        double d = 0.05;
-        double mus[2] = {1.0, 1.1};
+        //std::vector<double> ds = {0.005, 0.009, 0.016, 0.028, 0.05, 0.089, 0.158, 0.281, 0.5};
 
-        for (double mu : mus)
-            simulateReactionDiffusionSystem2DHyperReducedWithFOM<CellType::QUADRILATERAL>(nx, ny, d, mu, Lx, Ly, bottomLeftx, bottomLefty);
+        std::vector<double> ds = {0.03, 0.04, 0.05, 0.06, 0.07, 0.035, 0.045, 0.055, 0.065};
+
+        std::vector<double> mus = {
+            1.00, 1.02, 1.04, 1.06, 1.08,
+            1.10, 1.12, 1.14, 1.16, 1.18,
+            1.20};
+
+        /*
+        std::vector<double> mus = {
+            1.00, 1.02, 1.04, 1.06, 1.08,
+            1.10, 1.12, 1.14, 1.16, 1.18,
+            1.20, 1.22, 1.24, 1.26, 1.28,
+            1.30, 1.32, 1.34, 1.36, 1.38,
+            1.40, 1.42, 1.44, 1.46, 1.48, 1.50};
         */
 
-        testSAWECSW();
+        double PODtol = 0.5e-4;
+        double ECSWtol = 5e-3;
+
+        for (double mu : mus)
+        {
+            for (double d: ds)
+                simulateReactionDiffusionSystem2DHyperReducedWithFOM<CellType::QUADRILATERAL>(nx, ny, d, mu, Lx, Ly, bottomLeftx, bottomLefty, PODtol, ECSWtol);
+        }
+
+        std::vector<double> muTrain = {1.0, 1.1, 1.2, 1.3, 1.34, 1.4, 1.46, 1.5}; //STABLE
+        //std::vector<double> muTrain = {1.0, 1.1, 1.2, 1.3, 1.4, 1.5}; //NOTSTABLE
+        //std::vector<double> muTrain = {1.0, 1.02, 1.04, 1.06, 1.08, 1.1};
+
+        std::vector<double> dTrain = {0.03, 0.04, 0.05, 0.06, 0.07};
+
+        std::vector<double> muTest = {
+            1.00, 1.02, 1.04, 1.06, 1.08,
+            1.10, 1.12, 1.14, 1.16, 1.18,
+            1.20, 1.22, 1.24, 1.26, 1.28,
+            1.30, 1.32, 1.34, 1.36, 1.38,
+            1.40, 1.42, 1.44, 1.46, 1.48, 1.50};
+
+        std::vector<double> dTest = {0.03, 0.035, 0.04, 0.045, 0.05, 0.055, 0.06, 0.065, 0.07};
+
+        //std::vector<double> smoothnessParams = {300}; //Good for Lagrange
+        //std::vector<double> smoothnessParams = {1}; //Good for PL
+        //std::vector<double> smoothnessParams = {0}; //Limit case 0 penalization
+        //std::vector<double> smoothnessParams = {std::numeric_limits<double>::infinity()}; //Limit case infinite penalization
+        //std::vector<double> smoothnessParams = {0, 0.1, 1, 10, 100, 1000, 10000, std::numeric_limits<double>::infinity()};
+        std::vector<double> smoothnessParams = {1, 10, 100, std::numeric_limits<double>::infinity()};
+
+        //testSAWECSWTruePOD<1>({dTrain}, {dTest}, smoothnessParams, "testSAWInterpTrue.h5", {1.0, 0.05}, "d", 5e-4);
 
     }catch (const exception& e)
     {

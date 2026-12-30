@@ -38,11 +38,7 @@
 #include <iostream> // [CUSTOM ADD]
 #include <vector> // [CUSTOM ADD]
 #include <stdexcept> // [CUSTOM ADD]
-#include <algorithm> // [CUSTOM ADD] (for std::sort)
 #include <random> // [CUSTOM ADD] (for the perturbed NNLS solve)
-#include <utility> // [CUSTOM ADD] (for std::move)
-#include <cmath> // [CUSTOM ADD] (for std::sqrt)
-#include <unordered_set> // [CUSTOM ADD] (for std::unordered_set)
 #include <unordered_map> // [CUSTOM ADD] (for std::unordered_map)
 
 namespace Eigen {
@@ -132,23 +128,6 @@ class NNLS {
   const SolutionVectorType &perturbedSolve(const RhsVectorType &b, const Scalar tau);
   // [END CUSTOM ADD]
 
-  // [CUSTOM ADD] SAW-NNLS
-  std::vector<SolutionVectorType> solve(
-    const RhsVectorType &b,
-    const std::vector<Eigen::Index>& subspaceStart,
-    const std::vector<Eigen::Index>& initialSupport = {}
-  );
-
-  template <typename Derived1, typename Derived2, typename Derived3>
-  void solveCurrentSubspaceOnRestrictedSupport(
-    const MatrixBase<Derived1>& b_k,
-    const MatrixBase<Derived2>& A_k,
-    MatrixBase<Derived3>& QR_k,
-    const std::vector<bool>& availableElements,
-    bool isFirst
-  );
-  // [END CUSTOM ADD]
-
   /** \brief Returns the solution if a problem was solved.
    * If not, an uninitialized vector may be returned. */
   const SolutionVectorType &x() const { return x_; }
@@ -163,8 +142,8 @@ class NNLS {
    * This is an absolute tolerance on the gradient of the Lagrangian, \f$A^T(Ax-b)-\lambda\f$
    * (with Lagrange multipliers \f$\lambda\f$).
    */
-  NNLS<MatrixType> &setTolerance(const Scalar &tolerance) {
-    tolerance_ = tolerance;
+  NNLS<MatrixType> &setTolerance(const Scalar &relTolerance) {
+    relTolerance_ = relTolerance;
     return *this;
   }
 
@@ -210,26 +189,6 @@ class NNLS {
   /** \internal Solves the least-squares problem \f$\left\Vert y-A^Nx\right\Vert_2^2\f$. */
   void solveInactiveSet_(const RhsVectorType &b);
 
-  // [CUSTOM ADD] For SAW-NNLS
-  template <typename Derived1, typename Derived2>
-  void moveToInactiveSet_(
-    Index idx,
-    const MatrixBase<Derived1>& A_k,
-    MatrixBase<Derived2>& QR_k);
-
-  template <typename Derived1, typename Derived2>
-  void moveToActiveSet_(
-    Index idx,
-    const MatrixBase<Derived1>& A_k,
-    MatrixBase<Derived2>& QR_k);
-
-  template <typename Derived1, typename Derived2, typename Derived3>
-  void solveInactiveSet_(
-    const MatrixBase<Derived1>& b_k,
-    const MatrixBase<Derived2>& A_k,
-    const MatrixBase<Derived3>& QR_k);
-  // [END CUSTOM ADD]
-
  private:
   // [CUSTOM REMOVE]
   // typedef Matrix<Scalar, ColsAtCompileTime, ColsAtCompileTime> MatrixAtAType;
@@ -244,6 +203,8 @@ class NNLS {
   bool verbose_;
 
   std::mt19937_64 generator_{std::random_device{}()};
+
+  Scalar relTolerance_;
   // [END CUSTOM ADD]
   /** \internal Holds the number of iterations. */
   Index iterations_;
@@ -290,6 +251,7 @@ NNLS<MatrixType>::NNLS()
     : max_iter_(-1),
       maxNumberOfSelected_(-1), // [CUSTOM ADD]
       verbose_(false), // [CUSTOM ADD]
+      relTolerance_(NumTraits<Scalar>::dummy_precision()), // [CUSTOM ADD]
       iterations_(0),
       info_(ComputationInfo::InvalidInput),
       numInactive_(0),
@@ -313,6 +275,7 @@ NNLS<MatrixType> &NNLS<MatrixType>::compute(const EigenBase<MatrixDerived> &A) {
   // max_iter_: unchanged
   // maxNumberOfSelected_: unchanged [CUSTOM ADD]
   // verbose_: unchanged [CUSTOM ADD]
+  // relTolerance_: unchanged [CUSTOM ADD]
   iterations_ = 0;
   info_ = ComputationInfo::Success;
   numInactive_ = 0;
@@ -381,7 +344,7 @@ const typename NNLS<MatrixType>::SolutionVectorType &NNLS<MatrixType>::solve(con
                 << "        " << std::flush;
     }
 
-    if (relResidual < tolerance_){
+    if (relResidual < relTolerance_){
       info_ = ComputationInfo::Success;
       return x_;
     }
@@ -405,8 +368,6 @@ const typename NNLS<MatrixType>::SolutionVectorType &NNLS<MatrixType>::solve(con
     const Scalar maxGradient = gradient_(index_sets_.tail(numActive)).maxCoeff(&argmaxGradient);
     argmaxGradient += numInactive_;  // because tail() skipped the first numInactive_ elements
 
-    // [CUSTOM REMOVE]
-    /*
     if (maxGradient < tolerance_) {
       info_ = ComputationInfo::Success;
 
@@ -418,8 +379,6 @@ const typename NNLS<MatrixType>::SolutionVectorType &NNLS<MatrixType>::solve(con
 
       return x_;
     }
-    */
-    // [END CUSTOM REMOVE]
 
     moveToInactiveSet_(argmaxGradient);
 
@@ -560,7 +519,7 @@ const typename NNLS<MatrixType>::SolutionVectorType &NNLS<MatrixType>::perturbed
     }
     ++outerCount;
 
-    if (relResidual < tolerance_){
+    if (relResidual < relTolerance_){
       info_ = ComputationInfo::Success;
       return x_;
     }
@@ -617,10 +576,8 @@ const typename NNLS<MatrixType>::SolutionVectorType &NNLS<MatrixType>::perturbed
     }
   }
 }
-// [END CUSTOM ADD]
 
-// [CUSTOM ADD] For SAW-ECSW algorithm
-
+// [CUSTOM ADD]
 template <typename scalar, typename MatrixType>
 std::vector<scalar> computeSubspacesCoherenceScores(
   const MatrixType& A,
@@ -714,303 +671,6 @@ std::vector<scalar> computeSubspacesCoherenceScores(
 
   return coherenceScores;
 }
-
-template <typename MatrixType>
-template <typename Derived1, typename Derived2, typename Derived3>
-void NNLS<MatrixType>::solveCurrentSubspaceOnRestrictedSupport(
-  const MatrixBase<Derived1>& b_k,
-  const MatrixBase<Derived2>& A_k,
-  MatrixBase<Derived3>& QR_k,
-  const std::vector<bool>& availableElements,
-  bool isFirst)
-{
-  const Index maxNumberOfSelected =
-    maxNumberOfSelected_ <= 0
-        ? A_.cols()
-        : maxNumberOfSelected_;
-
-  const Index maxIterations = this->maxIterations();
-
-  tempRhsVector_.resize(A_k.rows());
-
-  // Initialize solver
-  iterations_ = 0;
-  info_ = ComputationInfo::NumericalIssue;
-  x_.setZero();
-
-  index_sets_ = IndicesType::LinSpaced(A_.cols(), 0, A_.cols() - 1);  // Identity permutation.
-  numInactive_ = 0;
-
-  // Precompute A_k^T*b_k
-  Atb_.noalias() = A_k.transpose() * b_k;
-  
-  const Scalar bk_norm = b_k.norm();
-
-  Index outerCount = 0;
-
-  bool achievedTolerance = false;
-
-  // OUTER LOOP
-  while (true) 
-  {
-    tempRhsVector_.noalias() = A_k * x_;
-
-    const Scalar relResidual = (tempRhsVector_ - b_k).norm() / bk_norm;
-
-    if (verbose_ && outerCount % 50 == 0)
-    {
-      std::cout << "\rNNLS current support for this subspace : " << numInactive_ << ". Relative residual : " << relResidual
-                << "                  " << std::flush;
-    }
-
-    if (relResidual < tolerance_)
-    {
-      if (isFirst) // First subspace stops whenever tolerance is achieved
-      {
-        info_ = ComputationInfo::Success;
-        return;
-      }
-      else // Subsequent subspaces must enrich their support as mush as possible
-      {
-        achievedTolerance = true;
-      }
-    }
-
-    // Maximum number of selected variables
-    if (numInactive_ >= maxNumberOfSelected) {
-      info_ = ComputationInfo::NoConvergence;
-      std::cerr << "[Warning]: Maximum number of elements selected by ECSW reached before tolerance" << std::endl;
-      return;
-    }
-
-    gradient_.noalias() = Atb_ - A_k.transpose() * tempRhsVector_;
-
-    Index argmaxGradient = -1;
-    Scalar maxGradient = 0.0;
-
-    for (Index i(numInactive_); i < A_.cols(); ++i)
-    {
-      const Index idx = index_sets_[i];
-      if (availableElements[idx] && gradient_(idx) > maxGradient)
-      {
-        maxGradient = gradient_(idx);
-        argmaxGradient = i;
-      }
-    }
-
-    // If no positive gradient-element in the available support, either:
-    if (argmaxGradient == -1)
-    {
-      if (achievedTolerance) // stop if the tolerance was already achieved
-      {
-        info_ = ComputationInfo::Success;
-        return;
-      }
-      else // allow enrichment (i.e. select element outside the support)
-      {
-        const Index numActive = A_.cols() - numInactive_;
-        maxGradient = gradient_(index_sets_.tail(numActive)).maxCoeff(&argmaxGradient);
-        argmaxGradient += numInactive_;
-      }
-    }
-
-    moveToInactiveSet_(argmaxGradient, A_k, QR_k);
-
-    // INNER LOOP
-    while (true)
-    {
-      // Check if max. number of iterations is reached
-      if (iterations_ >= maxIterations) {
-        info_ = ComputationInfo::NoConvergence;
-        return;
-      }
-
-      // Solve least-squares problem in inactive set only,
-      // this step is rather trivial as moveToInactiveSet_ & moveToActiveSet_
-      // updates the QR decomposition of inactive columns A^N.
-      // solveInactiveSet_ puts the solution in y_
-      solveInactiveSet_(b_k, A_k, QR_k);
-      ++iterations_;  // The solve is expensive, so that is what we count as an iteration.
-
-      // Check feasibility...
-      bool feasible = true;
-      Scalar alpha = NumTraits<Scalar>::highest(); // largest finite representable value of the numeric type Scalar
-      Index infeasibleIdx = -1;  // Which variable became infeasible first.
-      for (Index i = 0; i < numInactive_; i++) {
-        Index idx = index_sets_[i];
-        if (y_(idx) < 0) {
-          // t should always be in [0,1].
-          Scalar t = -x_(idx) / (y_(idx) - x_(idx));
-          if (alpha > t) {
-            alpha = t;
-            infeasibleIdx = i;
-            feasible = false;
-          }
-        }
-      }
-
-      // If solution is feasible, exit to outer loop
-      if (feasible) {
-        x_.noalias() = y_;
-        break;
-      }
-
-      // Infeasible solution -> interpolate to feasible one
-      for (Index i = 0; i < numInactive_; i++) {
-        Index idx = index_sets_[i];
-        x_(idx) += alpha * (y_(idx) - x_(idx));
-      }
-
-      // Remove these indices from the inactive set and update QR decomposition
-      moveToActiveSet_(infeasibleIdx, A_k, QR_k);
-    }
-    ++outerCount;
-  }
-}
-
-template <typename MatrixType>
-std::vector<typename NNLS<MatrixType>::SolutionVectorType> NNLS<MatrixType>::solve(
-  const RhsVectorType &b,
-  const std::vector<Eigen::Index>& subspaceStart,
-  const std::vector<Eigen::Index>& initialSupport)
-{
-  std::size_t nSubspaces = subspaceStart.size() - 1;
-  
-  std::vector<bool> availableElements(A_.cols(), true);
-
-  // If no user-provided support, first processed subspace uses the support produced by global ECSW
-  if (initialSupport.size() == 0)
-  {
-    this->solve(b);
-
-    for (Index i(0); i < A_.cols(); ++i)
-    {
-      if (x_(i) > 0.0)
-        availableElements[static_cast<std::size_t>(i)] = true;
-    }
-  }
-  else
-  {
-    for (const Index& i : initialSupport)
-    {
-      availableElements[static_cast<std::size_t>(i)] = true;
-    }
-  }
-
-  std::vector<SolutionVectorType> x_s(nSubspaces, SolutionVectorType::Zero(A_.cols()));
-
-  // Computing average positive correlation of each subspace for ordering
-  std::size_t sampleSize = 300000;
-  std::vector<Scalar> coherenceScores = computeSubspacesCoherenceScores<Scalar>(A_, subspaceStart, generator_, sampleSize);
-
-  // Sorting in increasing positive coherence order
-  std::vector<Index> subspaceOrder(nSubspaces);
-  std::iota(subspaceOrder.begin(), subspaceOrder.end(), Index(0));
-
-  std::sort(subspaceOrder.begin(), subspaceOrder.end(),
-      [&](Index i, Index j)
-      {
-          return coherenceScores[i] < coherenceScores[j];
-      });
-
-  if (verbose_)
-  {
-    std::cout << "Processing order : [";
-    for (std::size_t k(0); k < nSubspaces; ++k)
-    {
-      if (k != nSubspaces - 1)
-      {
-        std::cout << "{" << subspaceOrder[k] << " : "  << coherenceScores[subspaceOrder[k]] << "}, ";
-      }
-      else
-      {
-        std::cout << "{" << subspaceOrder[k] << " : "  << coherenceScores[subspaceOrder[k]] << "}]" << std::endl;
-      }
-
-    }
-  }
-  
-  for (std::size_t j(0); j < nSubspaces; ++j)
-  {
-    const bool isFirst = (j == 0);
-
-    const Index k = subspaceOrder[j];
-
-    const Index start = subspaceStart[k];
-    const Index numRows = subspaceStart[k + 1] - start;
-
-    const auto b_k_original = b.segment(start, numRows); // Eigen block view expession, no additional memory allocation
-    const auto A_k = A_.middleRows(start, numRows); // Eigen block view expession, no additional memory allocation
-  
-    auto QR_k = QR_.topRows(numRows); // Eigen block view expession, no additional memory allocation
-
-    RhsVectorType b_k = b_k_original; // Copy here, because b_k might be modified to enforce strict positivity of the solution
-
-    std::vector<bool> availableElementsOnCurrentSubspace = availableElements;
-
-    std::cout << "\nStarting common support solve of subspace " << k << "." << std::endl;
-
-    while (true)
-    {
-      solveCurrentSubspaceOnRestrictedSupport(b_k, A_k, QR_k, availableElementsOnCurrentSubspace, isFirst);
-
-      if (isFirst)
-        break;
-      
-      std::vector<Index> zeroWeightsToConstrain;
-
-      for (Index i(0); i < A_.cols(); ++i)
-      {
-        if (x_(i) <= 0.0 && availableElementsOnCurrentSubspace[static_cast<std::size_t>(i)] == true)
-          zeroWeightsToConstrain.push_back(i);
-      }
-
-      if (zeroWeightsToConstrain.size() == 0)
-      {
-        break;
-      }
-      else
-      {
-        std::cout << "\nFound " << zeroWeightsToConstrain.size() << " zero weights to constrain." << std::endl;
-        x_s[k](zeroWeightsToConstrain) = x_s[subspaceOrder[j-1]](zeroWeightsToConstrain);
-        b_k.noalias() = b_k_original - A_k * x_s[k];
-
-        for (const Index& i : zeroWeightsToConstrain)
-        {
-          availableElementsOnCurrentSubspace[static_cast<std::size_t>(i)] = false;
-        }
-      }
-    }
-
-    if (isFirst)
-    {
-      x_s[k].noalias() = x_;
-    }
-    else
-    {
-      x_s[k]+= x_;
-    }
-
-    if (info_ != ComputationInfo::Success)
-    {
-      break;
-    }
-
-    if (isFirst) // The common support is a subset of the global ECSW support computed by the first (i.e. "hardest") subspace
-      availableElements = std::vector<bool>(A_.cols(), false);
-
-    // Set the new available support for the next subspace (union of the previous support and the potentialy enriched new support)
-    for (Index i(0); i < numInactive_; ++i)
-    {
-      availableElements[index_sets_[i]] = true;
-    }
-  }
-
-  // Recovering solver state:
-  tempRhsVector_.resize(A_.rows());
-
-  return x_s;
-}
 // [END CUSTOM ADD]
 
 template <typename MatrixType>
@@ -1051,71 +711,6 @@ void NNLS<MatrixType>::solveInactiveSet_(const RhsVectorType &b) {
   //  = the least-squares solution for the inactive variables.
   tempSolutionVector_.head(numInactive_) =            //
       QR_.topLeftCorner(numInactive_, numInactive_)   //
-          .template triangularView<Upper>()           //
-          .solve(tempRhsVector_.head(numInactive_));  //
-
-  // tempSol(numInactive_:end) := 0 = the value for the constrained variables.
-  tempSolutionVector_.tail(y_.size() - numInactive_).setZero();
-
-  // Back permute into original column order of A
-  y_.noalias() = index_sets_.asPermutation() * tempSolutionVector_.head(y_.size());
-}
-
-// [CUSTOM ADD]
-template <typename MatrixType>
-template <typename Derived1, typename Derived2>
-void NNLS<MatrixType>::moveToInactiveSet_(
-  Index idx,
-  const MatrixBase<Derived1>& A_k,
-  MatrixBase<Derived2>& QR_k)
-{
-  // Update permutation matrix:
-  std::swap(index_sets_(idx), index_sets_(numInactive_));
-  numInactive_++;
-
-  // Perform rank-1 update of the QR decomposition stored in QR_ & qrCoeff_
-  internal::householder_qr_inplace_update(QR_k, qrCoeffs_, A_k.col(index_sets_(numInactive_ - 1)), numInactive_ - 1,
-                                          tempSolutionVector_.data());
-}
-
-template <typename MatrixType>
-template <typename Derived1, typename Derived2>
-void NNLS<MatrixType>::moveToActiveSet_(
-  Index idx,
-  const MatrixBase<Derived1>& A_k,
-  MatrixBase<Derived2>& QR_k)
-{
-  // swap index with last inactive one & reduce number of inactive columns
-  std::swap(index_sets_(idx), index_sets_(numInactive_ - 1));
-  numInactive_--;
-
-  // Update QR decomposition starting from the removed index up to the end [idx, ..., numInactive_]
-  for (Index i = idx; i < numInactive_; i++) {
-    Index col = index_sets_(i);
-    internal::householder_qr_inplace_update(QR_k, qrCoeffs_, A_k.col(col), i, tempSolutionVector_.data());
-  }
-}
-
-template <typename MatrixType>
-template <typename Derived1, typename Derived2, typename Derived3>
-void NNLS<MatrixType>::solveInactiveSet_(
-  const MatrixBase<Derived1>& b_k,
-  const MatrixBase<Derived2>& A_k,
-  const MatrixBase<Derived3>& QR_k)
-{
-  eigen_assert(numInactive_ > 0);
-
-  tempRhsVector_.noalias() = b_k;
-
-  // tmpRHS(0:numInactive_-1) := Q'*b
-  // tmpRHS(numInactive_:end) := useless stuff we would rather not compute at all.
-  tempRhsVector_.applyOnTheLeft(
-      householderSequence(QR_k.leftCols(numInactive_), qrCoeffs_.head(numInactive_)).transpose());
-
-  // tempSol(0:numInactive_-1) := inv(R) * Q' * b
-  //  = the least-squares solution for the inactive variables.
-  tempSolutionVector_.head(numInactive_) =            //
-      QR_k.topLeftCorner(numInactive_, numInactive_)   //
           .template triangularView<Upper>()           //
           .solve(tempRhsVector_.head(numInactive_));  //
 

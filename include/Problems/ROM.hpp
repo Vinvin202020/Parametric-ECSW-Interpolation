@@ -175,9 +175,9 @@ class ReactionDiffusionROM : public TimeDependentSystem<Eigen::MatrixXd>
             return this->BC.reconstruct(reducedBasis.reconstruct(q), t);
         }
 
-        void hyperReduceNonlinearOperator(const SimulationResult& results);
+        void hyperReduceNonlinearOperator(const SimulationResult& results, double tolerance = 5e-4);
 
-        void hyperReduceNonlinearOperator();
+        void hyperReduceNonlinearOperator(double tolerance = 5e-4);
 
         std::pair<Eigen::VectorXd, Eigen::VectorXd> getElementWeightsForHDF5() const // For saving with HDF5Writer
         {

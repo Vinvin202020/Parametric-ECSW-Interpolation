@@ -188,4 +188,106 @@ namespace TestUtils
 
         return output;
     }
+
+    template <
+        typename FEspace,
+        typename Integrator,
+        typename Evaluator>
+    std::vector<double> relativeSpaceTimeL2Error(
+        const FEspace& space,
+        const Integrator& integrator,
+        const Evaluator& evaluator,
+        const Eigen::MatrixXd& u,
+        const Eigen::MatrixXd& uRef)
+    {
+        if (u.rows() != uRef.rows() || u.cols() != uRef.cols())
+            throw VerboseError(
+                "Solution and reference solution dimensions do not match",
+                __FILE__, __LINE__
+            );
+
+        if (u.cols() == 0)
+            throw VerboseError(
+                "Solution snapshots matrix is empty",
+                __FILE__, __LINE__
+            );
+
+        if (u.rows() != static_cast<Eigen::Index>(space.numDOFs()))
+            throw VerboseError(
+                "Solution dimension does not match the finite element space",
+                __FILE__, __LINE__
+            );
+
+        std::vector<double> errorSquared(space.numFields(), 0.0);
+        std::vector<double> exactSquared(space.numFields(), 0.0);
+
+        const auto& mesh = space.getMesh();
+
+        for (Eigen::Index time = 0; time < u.cols(); ++time)
+        {
+            const auto uTime = u.col(time);
+            const auto uRefTime = uRef.col(time);
+
+            for (std::size_t element = 0; element < mesh.numElements(); ++element)
+            {
+                const auto solutionEvaluationsU =
+                    evaluator.getSolutionEvaluations(
+                        element,
+                        space.getElementCoefficients(element, uTime)
+                    );
+
+                const auto solutionEvaluationsURef =
+                    evaluator.getSolutionEvaluations(
+                        element,
+                        space.getElementCoefficients(element, uRefTime)
+                    );
+
+                for (std::size_t field = 0; field < space.numFields(); ++field)
+                {
+                    auto errorIntegrand = [&](const auto& xRef)
+                    {
+                        const std::size_t q = evaluator.getPointIndex(xRef);
+
+                        const double error =
+                            solutionEvaluationsU[q].values[field]
+                            - solutionEvaluationsURef[q].values[field];
+
+                        return error * error;
+                    };
+
+                    auto refIntegrand = [&](const auto& xRef)
+                    {
+                        const std::size_t q = evaluator.getPointIndex(xRef);
+
+                        const double refEval =
+                            solutionEvaluationsURef[q].values[field];
+
+                        return refEval * refEval;
+                    };
+
+                    errorSquared[field] +=
+                        integrator.integrateReference(element, errorIntegrand);
+
+                    exactSquared[field] +=
+                        integrator.integrateReference(element, refIntegrand);
+                }
+            }
+        }
+
+        std::vector<double> output(space.numFields());
+
+        for (std::size_t field = 0; field < space.numFields(); ++field)
+        {
+            if (exactSquared[field] == 0.0)
+                throw VerboseError(
+                    "Reference solution has zero space-time L2 norm",
+                    __FILE__, __LINE__
+                );
+
+            output[field] =
+                std::sqrt(errorSquared[field] / exactSquared[field]);
+        }
+
+        return output;
+    }
 }

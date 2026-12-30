@@ -26,10 +26,9 @@ add_executable(main
     src/Problems/FOM.cpp
     src/Problems/ROM.cpp
     src/ROMutilities/ReducedBasis.cpp
+    src/ROMutilities/ORBI.cpp
     src/ROMutilities/Sinkhorn.cpp
-    src/ROMutilities/ECSWInterpolator.cpp
-    src/ROMutilities/ECSWWeightInterpolator.cpp
-    src/ROMutilities/ECSWPruning.cpp
+    src/ROMutilities/Interpolator.cpp
     src/IO/HDF5Writer.cpp
     src/IO/HDF5Reader.cpp
 )

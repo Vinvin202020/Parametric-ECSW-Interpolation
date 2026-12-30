@@ -62,9 +62,9 @@ Mesh<spatialDim> readMesh(const HDF5Reader& reader)
     return Mesh<spatialDim>(std::move(nodesArray), std::move(elementsArray));
 }
 
-inline ReducedBasis readBasis(const HDF5Reader& reader)
+inline ReducedBasis readBasis(const HDF5Reader& reader, const std::string& model = "rom")
 {
-    return ReducedBasis(reader.readDataset("rom/basis"));
+    return ReducedBasis(reader.readDataset(model + "/basis"), reader.readSizeTAttribute(model, "basisDim"));
 }
 
 inline ConstraintHandler readConstraints(const HDF5Reader& reader)

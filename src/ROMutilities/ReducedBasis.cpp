@@ -3,9 +3,17 @@
 #include <ROMutilities/ReducedBasis.hpp>
 #include <Common/CustomErrors.hpp>
 
-ReducedBasis::ReducedBasis(Eigen::MatrixXd basis)
-:V(std::move(basis))
-{}
+ReducedBasis::ReducedBasis(Eigen::MatrixXd basis, std::size_t reducedDimension)
+:fullV(std::move(basis))
+{
+    if (reducedDimension > static_cast<std::size_t>(fullV.cols()))
+        throw VerboseError(
+            "Reduced dimension exceeds the number of available basis vectors",
+            __FILE__, __LINE__
+        );
+
+    V = fullV.leftCols(reducedDimension > 0 ? reducedDimension : static_cast<std::size_t>(fullV.cols()));
+}
 
 Eigen::VectorXd ReducedBasis::project(const Eigen::VectorXd& u) const
 {
@@ -27,13 +35,6 @@ Eigen::VectorXd ReducedBasis::orthogonalProjection(const Eigen::VectorXd& u) con
     return V * (V.transpose() * u);
 }
 
-/*
-Eigen::MatrixXd ReducedBasis::orthogonalProjection(const Eigen::MatrixXd& u_snapshots) const
-{
-    return V * V.transpose() * u_snapshots;
-}
-*/
-
 Eigen::VectorXd ReducedBasis::reconstruct(const Eigen::VectorXd& q) const
 {
     return V * q;
@@ -48,6 +49,12 @@ Eigen::MatrixXd ReducedBasis::reconstruct(const Eigen::MatrixXd& q_snapshots) co
 ReducedBasis POD::compute(const Eigen::MatrixXd& snapshots, std::size_t reducedDimension, bool verbose)
 {
     Eigen::JacobiSVD<Eigen::MatrixXd> svd(snapshots, Eigen::ComputeThinU);
+
+    if (svd.info() != Eigen::Success)
+        throw VerboseError(
+            "SVD computation failed",
+            __FILE__, __LINE__
+        );
 
     const auto& sigma = svd.singularValues();
     const double totalEnergy = sigma.squaredNorm();
@@ -78,15 +85,27 @@ ReducedBasis POD::compute(const Eigen::MatrixXd& snapshots, std::size_t reducedD
                   << " %" << std::endl;
     }
 
-    return ReducedBasis(svd.matrixU().leftCols(reducedDimension));
+    return ReducedBasis(svd.matrixU(), reducedDimension);
 }
 
 ReducedBasis POD::compute(const Eigen::MatrixXd& snapshots, double tolerance, bool verbose)
 {
+    if (tolerance < 0.0 || tolerance >= 1.0)
+        throw VerboseError(
+            "Tolerance must belong to [0, 1)",
+            __FILE__, __LINE__
+        );
+
     Eigen::JacobiSVD<Eigen::MatrixXd> svd(
         snapshots,
         Eigen::ComputeThinU
     );
+
+    if (svd.info() != Eigen::Success)
+        throw VerboseError(
+            "SVD computation failed",
+            __FILE__, __LINE__
+        );
 
     const auto& sigma = svd.singularValues();
 
@@ -98,7 +117,7 @@ ReducedBasis POD::compute(const Eigen::MatrixXd& snapshots, double tolerance, bo
     }
 
     double retainedEnergy = 0.0;
-    const double targetEnergy = (1.0 - tolerance * tolerance) * totalEnergy;;
+    const double targetEnergy = (1.0 - tolerance * tolerance) * totalEnergy;
 
     std::size_t r = 0;
     while (r < sigma.size() && retainedEnergy < targetEnergy)
@@ -119,5 +138,5 @@ ReducedBasis POD::compute(const Eigen::MatrixXd& snapshots, double tolerance, bo
                 << std::sqrt(energyLost) << '\n';
     }
 
-    return ReducedBasis(svd.matrixU().leftCols(r));
+    return ReducedBasis(svd.matrixU(), r);
 }
